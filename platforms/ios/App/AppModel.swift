@@ -3,6 +3,14 @@ import CoreLocation
 import Foundation
 import MotoNavigationCore
 
+/// Survives a cold launch. iOS may reclaim a backgrounded navigation app when
+/// the rider stops for a while; without this record the relaunched app came up
+/// at the destination search screen and the round display lost its guidance.
+struct NavigationSessionRecord: Codable {
+    var place: PlaceSearchResult
+    var startedAt: Date
+}
+
 struct DisplaySettingsState: Equatable, Codable {
     var brightnessPercent: Double = 80
     var arrowSize: Int = 1
@@ -69,6 +77,9 @@ final class AppModel: ObservableObject {
     private static let recentPlacesKey = "MotoGPS.RecentPlaces.v1"
     private static let displaySettingsKey = "MotoGPS.DisplaySettings.v1"
     private static let cachedWeatherPointKey = "MotoGPS.CachedWeatherPoint.v1"
+    private static let activeNavigationSessionKey = "MotoGPS.ActiveNavigationSession.v1"
+    private var restoreNavigationTask: Task<Void, Never>?
+    private var pendingAutoStartNavigation = false
 
     init(gatewayBaseURL: URL = AppConfiguration.gatewayBaseURL) {
         liveRouteProvider = AmapGatewayRouteProvider(baseURL: gatewayBaseURL)
@@ -176,6 +187,7 @@ final class AppModel: ObservableObject {
         mediaController.start()
         bluetooth.connect()
         updateDisplaySettings(displaySettings)
+        restoreActiveNavigationIfPossible()
 
         #if DEBUG
         // Command-line-only hook for a repeatable phone-to-round-screen smoke
@@ -193,6 +205,7 @@ final class AppModel: ObservableObject {
         routePreviewTask?.cancel()
         weatherRefreshTask?.cancel()
         arrivalStopTask?.cancel()
+        restoreNavigationTask?.cancel()
     }
 
     var isGatewayConfigured: Bool {
@@ -575,6 +588,8 @@ final class AppModel: ObservableObject {
         isNavigationActive = started
         if !started {
             self.runtime = nil
+        } else {
+            saveNavigationSession(selectedPlace)
         }
     }
 
@@ -608,6 +623,7 @@ final class AppModel: ObservableObject {
 
     func stopNavigation() {
         resetArrivalStop()
+        clearNavigationSession()
         runtime?.stop()
         runtime = nil
         isNavigationActive = false
@@ -665,11 +681,65 @@ final class AppModel: ObservableObject {
         arrivalStopHandled = false
     }
 
+    private func saveNavigationSession(_ place: PlaceSearchResult) {
+        let record = NavigationSessionRecord(place: place, startedAt: Date())
+        guard let data = try? JSONEncoder().encode(record) else { return }
+        UserDefaults.standard.set(data, forKey: Self.activeNavigationSessionKey)
+    }
+
+    private func clearNavigationSession() {
+        restoreNavigationTask?.cancel()
+        restoreNavigationTask = nil
+        pendingAutoStartNavigation = false
+        UserDefaults.standard.removeObject(forKey: Self.activeNavigationSessionKey)
+    }
+
+    /// iOS may terminate a backgrounded navigation app while the rider is
+    /// parked, which then looked like "the app left navigation" and left the
+    /// round display on its disconnected page. Resume the interrupted trip on
+    /// launch: the destination is persisted, the route is requested again from
+    /// the current fix, and guidance restarts by itself.
+    private func restoreActiveNavigationIfPossible() {
+        guard let data = UserDefaults.standard.data(
+                forKey: Self.activeNavigationSessionKey
+              ),
+              let record = try? JSONDecoder().decode(
+                NavigationSessionRecord.self, from: data
+              ),
+              Date().timeIntervalSince(record.startedAt) < 6 * 3600,
+              isGatewayConfigured
+        else {
+            UserDefaults.standard.removeObject(
+                forKey: Self.activeNavigationSessionKey)
+            return
+        }
+
+        selectedPlace = record.place
+        destinationQuery = record.place.name
+        pendingAutoStartNavigation = true
+        restoreNavigationTask = Task { @MainActor [weak self] in
+            // The preview request needs a current fix; the one-shot location
+            // request after launch normally answers within a few seconds.
+            for _ in 0 ..< 20 {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.pendingAutoStartNavigation else { return }
+                if self.searchLocation.latestPoint != nil {
+                    self.planRoutePreview()
+                    return
+                }
+            }
+            guard let self else { return }
+            self.pendingAutoStartNavigation = false
+        }
+    }
+
     private func scheduleArrivalStopIfNeeded() {
         guard isNavigationActive, !isDemoActive, !arrivalStopHandled else { return }
         arrivalStopHandled = true
         arrivalStopTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(3))
+            // The round display shows a five second trip summary after the
+            // arrival frame; stopping sooner tore that summary off the panel.
+            try? await Task.sleep(for: .seconds(8))
             guard let self,
                   self.isNavigationActive,
                   !self.isDemoActive,
@@ -748,6 +818,10 @@ final class AppModel: ObservableObject {
                 self.routePreviewOrigin = origin
                 self.routePreviewFailure = nil
                 self.isPlanningRoutePreview = false
+                if self.pendingAutoStartNavigation {
+                    self.pendingAutoStartNavigation = false
+                    self.startNavigation()
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -758,6 +832,7 @@ final class AppModel: ObservableObject {
     }
 
     private func failRoutePreview(_ message: String) {
+        pendingAutoStartNavigation = false
         routePreviewTask?.cancel()
         routePreviewTask = nil
         routePreviewCandidates = []
