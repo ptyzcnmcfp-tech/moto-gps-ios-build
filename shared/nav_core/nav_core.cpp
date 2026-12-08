@@ -511,11 +511,23 @@ void NavCore::update_route_match(const Gcj02Point& position,
   view_.route_progress_m = std::max(
       view_.route_progress_m,
       std::clamp(projection.along_route_m, 0.0, route_.total_distance_m));
+
+  // Along-route remaining distance can never be shorter than the straight line
+  // from the rider to the destination.  A single jittered fix (a street away,
+  // next to a building or under a viaduct) can otherwise match the final metres
+  // of the route and consume the whole trip: the panel then shows a few metres
+  // left, declares arrival and closes the navigation page long before the rider
+  // is actually there.  Folding that physically impossible progress back keeps
+  // the arrival test honest without touching legitimate long-gap recovery.
+  const double final_distance =
+      distance_m(position, route_.polyline.back());
+  const double progress_cap = std::max(
+      0.0, route_.total_distance_m - std::max(0.0, final_distance));
+  view_.route_progress_m = std::min(view_.route_progress_m, progress_cap);
+
   update_route_view(position, view_.route_progress_m);
   update_derived_route_fields();
 
-  const double final_distance =
-      distance_m(position, route_.polyline.back());
   const bool at_destination =
       final_distance <= config_.arrival_radius_m &&
       view_.remaining_distance_m <= config_.arrival_radius_m * 2.0F;
