@@ -162,8 +162,11 @@ struct BLEMapSceneDelivery {
     }
 
     mutating func expire(nowMs: UInt64) {
+        // 12 s, not 3 s: the panel acknowledges a scene only after it has
+        // decoded the whole logical message, and it renders at a few frames
+        // per second while doing that.
         guard let pending, let sentAtMs = pending.sentAtMs, nowMs >= sentAtMs,
-              nowMs - sentAtMs >= 3_000 else { return }
+              nowMs - sentAtMs >= 12_000 else { return }
         self.pending = nil
         timeoutCount += 1
     }
@@ -171,6 +174,9 @@ struct BLEMapSceneDelivery {
     mutating func queueWasDiscarded() {
         pending = nil
         acknowledgedRevision = nil
+        // A retry must be allowed to run again, otherwise the scene is dropped
+        // for the rest of the session after three slow acknowledgements.
+        timeoutCount = 0
     }
 }
 
@@ -209,7 +215,6 @@ final class ESP32BLECentral: NSObject {
     private static let displaySettingsCapability: UInt32 = 1 << 8
     private static let weatherSnapshotCapability: UInt32 = 1 << 9
     private static let timeSyncCapability: UInt32 = 1 << 10
-    private static let incomingCallCapability: UInt32 = 1 << 11
     private static let timeSyncIntervalMs: UInt64 = 30_000
 
     private struct RouteGeometrySignature: Equatable {
@@ -244,11 +249,6 @@ final class ESP32BLECentral: NSObject {
     private var pendingMediaState: PhoneMediaState?
     private var pendingDisplaySettings: PendingDisplaySettings?
     private var pendingWeatherSnapshot: MotoBLEWeatherSnapshotInput?
-    /// A call that rang while the link was down is replayed as "missed" as
-    /// soon as the protocol is ready again.
-    private var pendingMissedCall: MotoBLEIncomingCallInput?
-    private var ringingWasSent = false
-    private var ringingCall: (id: UInt8, caller: String)?
     private var pendingMapScene: OfflineMapSceneWindow?
     private var mapSceneDelivery = BLEMapSceneDelivery()
     private var mapSceneFinalFrame: Data?
@@ -279,12 +279,12 @@ final class ESP32BLECentral: NSObject {
     private var lastTimeSyncAtMs: UInt64 = 0
     private var lastRouteGeometrySignature: RouteGeometrySignature?
     private var lastValidDeviceFrameAtMs: UInt64 = 0
-    private var deviceHeartbeatTimeoutMs: UInt64 = 5_000
+    /// Never treat a short silence as a dead panel. The display decodes a full
+    /// map scene and rebuilds geometry on one UI task, so its heartbeat reply
+    /// can lag badly under load without anything being wrong with the link.
+    static let minimumDeviceLivenessTimeoutMs: UInt64 = 20_000
+    private var deviceHeartbeatTimeoutMs: UInt64 = 20_000
     private var outboundFrames: [Data] = []
-    /// Frames parked at the head of the queue that must survive an overflow
-    /// reset: an incoming call is a one-shot event and cannot be re-derived
-    /// from any later state, unlike navigation snapshots.
-    private var outboundUrgentFrames = 0
     private var writeWithResponseInFlight = false
     private var commandIDBySequence: [UInt16: UInt16] = [:]
     private var commandStatusByID: [UInt16: BLECommandDisposition] = [:]
@@ -391,47 +391,6 @@ final class ESP32BLECentral: NSObject {
     func sendWeatherSnapshot(_ weather: MotoBLEWeatherSnapshotInput) {
         pendingWeatherSnapshot = weather
         flushPendingWeatherSnapshot()
-    }
-
-    /// Phone call interruption. `state` is 0 ringing, 1 ended, 2 missed.
-    /// Ringing is best effort; a call that could not be delivered while the
-    /// link was down is retained and replayed as a missed-call card.
-    func sendIncomingCall(state: UInt8, callID: UInt8, caller: String) {
-        let input = MotoBLEIncomingCallInput()
-        input.state = state
-        input.callID = callID
-        input.callerName = caller
-        switch state {
-        case 0:
-            ringingCall = (callID, caller)
-            ringingWasSent = deliverIncomingCall(input)
-        case 1:
-            if ringingWasSent {
-                _ = deliverIncomingCall(input)
-            } else if ringingCall != nil {
-                let missed = MotoBLEIncomingCallInput()
-                missed.state = 2
-                missed.callID = callID
-                missed.callerName = caller
-                if !deliverIncomingCall(missed) { pendingMissedCall = missed }
-            }
-            ringingWasSent = false
-            ringingCall = nil
-        default:
-            if !deliverIncomingCall(input) { pendingMissedCall = input }
-        }
-    }
-
-    @discardableResult
-    private func deliverIncomingCall(_ input: MotoBLEIncomingCallInput) -> Bool {
-        guard protocolReady, let codec else { return false }
-        do {
-            try send(codec.encodeIncomingCall(input), urgent: true)
-            return true
-        } catch {
-            recoverFromTransportError(error.localizedDescription)
-            return false
-        }
     }
 
     /// Sends the phone wall clock to the round display. The device keeps its
@@ -696,7 +655,14 @@ final class ESP32BLECentral: NSObject {
                 // Keeping the attempt count until here gives repeated GATT or
                 // handshake failures a real exponential backoff.
                 reconnectAttempt = 0
-                deviceHeartbeatTimeoutMs = handshake.deviceLivenessTimeoutMs
+                // The panel advertises a liveness window, but never honour one
+                // that is shorter than this floor: a teardown costs a full
+                // re-handshake and a fresh map scene, and the round display
+                // legitimately goes quiet for seconds while it decodes one.
+                deviceHeartbeatTimeoutMs = max(
+                    handshake.deviceLivenessTimeoutMs,
+                    Self.minimumDeviceLivenessTimeoutMs
+                )
                 snapshot.connection = .connected(
                     name: peripheral?.name ?? "MOTO GPS"
                 )
@@ -725,10 +691,6 @@ final class ESP32BLECentral: NSObject {
                 flushPendingDisplaySettings()
                 flushPendingWeatherSnapshot()
                 flushPendingMapScene()
-                if let missed = pendingMissedCall {
-                    pendingMissedCall = nil
-                    _ = deliverIncomingCall(missed)
-                }
             }
         } catch {
             recoverFromTransportError(error.localizedDescription)
@@ -826,9 +788,8 @@ final class ESP32BLECentral: NSObject {
         protocolReady = false
         peerCapabilities = 0
         lastValidDeviceFrameAtMs = 0
-        deviceHeartbeatTimeoutMs = 5_000
+        deviceHeartbeatTimeoutMs = Self.minimumDeviceLivenessTimeoutMs
         outboundFrames.removeAll()
-        outboundUrgentFrames = 0
         writeWithResponseInFlight = false
         commandIDBySequence.removeAll()
         commandStatusByID.removeAll()
@@ -911,19 +872,13 @@ final class ESP32BLECentral: NSObject {
     }
 
     @discardableResult
-    private func send(_ frames: [Data], urgent: Bool = false) throws -> Bool {
+    private func send(_ frames: [Data]) throws -> Bool {
         guard phoneToDeviceCharacteristic != nil else { return false }
         var resetQueuedFrames = false
         if outboundFrames.count + frames.count > 128 {
             // Preserve the newest complete snapshot rather than growing without
             // bound while iOS waits for CoreBluetooth backpressure to clear.
-            // One-shot events (the incoming-call frames) are kept, otherwise a
-            // chattering navigation queue could swallow a ringing call.
-            let keep = min(outboundUrgentFrames, outboundFrames.count)
-            let kept = Array(outboundFrames.prefix(keep))
             outboundFrames.removeAll(keepingCapacity: true)
-            outboundFrames.append(contentsOf: kept)
-            outboundUrgentFrames = kept.count
             // A queued geometry frame may have been discarded. Force the next
             // coalesced navigation send to restore a complete route before we
             // resume snapshot-only updates.
@@ -932,12 +887,7 @@ final class ESP32BLECentral: NSObject {
             mapSceneFinalFrame = nil
             resetQueuedFrames = true
         }
-        if urgent {
-            outboundFrames.insert(contentsOf: frames, at: 0)
-            outboundUrgentFrames += frames.count
-        } else {
-            outboundFrames.append(contentsOf: frames)
-        }
+        outboundFrames.append(contentsOf: frames)
         flushWrites()
         return resetQueuedFrames
     }
@@ -1160,7 +1110,6 @@ final class ESP32BLECentral: NSObject {
                 // how quickly the terminal drains its application RX queue, so
                 // a while loop can still overrun it when iOS reports space.
                 let frame = outboundFrames.removeFirst()
-                if outboundUrgentFrames > 0 { outboundUrgentFrames -= 1 }
                 peripheral.writeValue(
                     frame,
                     for: characteristic,
@@ -1180,7 +1129,6 @@ final class ESP32BLECentral: NSObject {
         else { return }
         writeWithResponseInFlight = true
         let frame = outboundFrames.removeFirst()
-        if outboundUrgentFrames > 0 { outboundUrgentFrames -= 1 }
         peripheral.writeValue(
             frame,
             for: characteristic,
@@ -1208,7 +1156,10 @@ final class ESP32BLECentral: NSObject {
     private func scheduleReconnect() {
         guard shouldMaintainConnection else { return }
         reconnectTask?.cancel()
-        let delays: [UInt64] = [1, 2, 4, 8, 15, 30]
+        // Fast first attempts: a dropped link is usually a short blip (a busy
+        // device or a pocket between the panel and the antenna), so the retry
+        // ladder stays at seconds instead of stretching to half a minute.
+        let delays: [UInt64] = [1, 1, 2, 3, 5, 8, 10]
         let delay = delays[min(reconnectAttempt, delays.count - 1)]
         reconnectAttempt = min(reconnectAttempt + 1, delays.count - 1)
         reconnectTask = Task { @MainActor [weak self] in
@@ -1247,8 +1198,12 @@ final class ESP32BLECentral: NSObject {
                 do {
                     self.mapSceneDelivery.expire(nowMs: now)
                     if self.mapSceneDelivery.timeoutCount >= 3 {
-                        self.recoverFromTransportError("周边地图传输未确认，正在重新连接")
-                        return
+                        // An unacknowledged map scene used to drop the whole
+                        // link, which the rider sees as "disconnected" exactly
+                        // when a reroute produces a new scene. Re-queue instead:
+                        // the device is slow under load, not dead.
+                        self.trace("map scene not acknowledged; re-sending")
+                        self.mapSceneDelivery.queueWasDiscarded()
                     }
                     if self.lastTimeSyncAtMs == 0 ||
                         now &- self.lastTimeSyncAtMs >= Self.timeSyncIntervalMs {
@@ -1651,8 +1606,10 @@ extension ESP32BLECentral: @preconcurrency CBPeripheralDelegate {
                                                 status: ack.status) {
                     trace("map acknowledged sequence=\(ack.acknowledgedSequence) status=\(ack.status)")
                     if mapSceneDelivery.timeoutCount >= 3 {
-                        recoverFromTransportError("周边地图连续接收失败，正在重新连接")
-                        return
+                        // Same reasoning as the heartbeat path: a slow device
+                        // that rejects a scene must be retried, not disconnected.
+                        trace("map scene rejected repeatedly; re-sending")
+                        mapSceneDelivery.queueWasDiscarded()
                     }
                     flushPendingMapScene()
                 }
