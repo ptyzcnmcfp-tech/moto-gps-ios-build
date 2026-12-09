@@ -579,7 +579,10 @@ final class ESP32BLECentral: NSObject {
     private func scheduleGattSetupTimeout(for candidate: CBPeripheral) {
         gattSetupTimeoutTask?.cancel()
         gattSetupTimeoutTask = Task { @MainActor [weak self, weak candidate] in
-            try? await Task.sleep(for: .seconds(6))
+            // A round display that is mid-frame on a weak link (-90 dBm) can
+            // take several seconds to answer service discovery. Six seconds was
+            // measured tearing a healthy link down; give a weak ride 15 s.
+            try? await Task.sleep(for: .seconds(15))
             guard !Task.isCancelled,
                   let self,
                   let candidate,
@@ -759,7 +762,7 @@ final class ESP32BLECentral: NSObject {
             // delayed while iOS restores encryption/CCCD state. Re-send the
             // idempotent session frame before tearing down a healthy radio
             // link. The ESP32 answers both Starting and Ready repeatedly.
-            for attempt in 1 ... 5 {
+            for attempt in 1 ... 12 {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled,
                       let self,
@@ -775,7 +778,9 @@ final class ESP32BLECentral: NSObject {
                     return
                 }
             }
-            try? await Task.sleep(for: .seconds(1))
+            // One more second per retry before giving up: a busy panel or a
+            // marginal link must not cost the rider a full reconnect cycle.
+            try? await Task.sleep(for: .seconds(2))
             guard !Task.isCancelled,
                   let self,
                   self.handshake?.stage == expectedStage,
