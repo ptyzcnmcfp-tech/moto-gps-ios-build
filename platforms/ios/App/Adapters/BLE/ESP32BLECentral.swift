@@ -269,6 +269,9 @@ final class ESP32BLECentral: NSObject {
     private var reconnectAttempt = 0
     private var reconnectTask: Task<Void, Never>?
     private var connectionTimeoutTask: Task<Void, Never>?
+    private var linkWatchdogTask: Task<Void, Never>?
+    private var scanRestartTask: Task<Void, Never>?
+    private var linkDownSinceMs: UInt64 = 0
     private var gattSetupTimeoutTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
@@ -318,6 +321,7 @@ final class ESP32BLECentral: NSObject {
     func connect() {
         trace("connect requested; central=\(central.state.rawValue)")
         shouldMaintainConnection = true
+        startLinkWatchdog()
         reconnectTask?.cancel()
         reconnectTask = nil
         switch central.state {
@@ -332,6 +336,9 @@ final class ESP32BLECentral: NSObject {
 
     func disconnect() {
         shouldMaintainConnection = false
+        stopLinkWatchdog()
+        scanRestartTask?.cancel()
+        scanRestartTask = nil
         allowsStateRestoration = false
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -466,11 +473,42 @@ final class ESP32BLECentral: NSObject {
 
     private func startScan() {
         guard central.state == .poweredOn else { return }
+        // A CBPeripheral left in `.disconnected` blocks didDiscover()'s
+        // `self.peripheral == nil` guard, which used to leave the app scanning
+        // forever with no callback ever accepted.
+        if let stale = peripheral, stale.state == .disconnected {
+            stale.delegate = nil
+            peripheral = nil
+        }
         snapshot.connection = .scanning
         central.scanForPeripherals(
             withServices: [Self.serviceUUID],
-            options: [CBCentralManagerScanOptionAllowDuplicatesKey: false]
+            options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
         )
+        startScanRestart()
+    }
+
+    /// CoreBluetooth can silently stop delivering discovery callbacks (radio
+    /// reset, Bluetooth toggled, a pending connect that was cancelled). Cycling
+    /// the scan every 10 s keeps discovery alive without touching the radio.
+    private func startScanRestart() {
+        scanRestartTask?.cancel()
+        scanRestartTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard !Task.isCancelled, let self else { return }
+                guard self.shouldMaintainConnection,
+                      !self.transportTeardownInProgress,
+                      self.peripheral == nil,
+                      self.central.state == .poweredOn
+                else { return }
+                self.central.stopScan()
+                self.central.scanForPeripherals(
+                    withServices: [Self.serviceUUID],
+                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true]
+                )
+            }
+        }
     }
 
     private func connectKnownPeripheralOrScan() {
@@ -508,6 +546,8 @@ final class ESP32BLECentral: NSObject {
     private func attachAndConnect(_ peripheral: CBPeripheral) {
         guard shouldMaintainConnection, !transportTeardownInProgress else { return }
         requiresFreshDiscovery = false
+        scanRestartTask?.cancel()
+        scanRestartTask = nil
         central.stopScan()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
@@ -525,7 +565,7 @@ final class ESP32BLECentral: NSObject {
     private func scheduleConnectionTimeout(for candidate: CBPeripheral) {
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = Task { @MainActor [weak self, weak candidate] in
-            try? await Task.sleep(for: .seconds(12))
+            try? await Task.sleep(for: .seconds(8))
             guard !Task.isCancelled,
                   let self,
                   let candidate,
@@ -1225,6 +1265,73 @@ final class ESP32BLECentral: NSObject {
             self.writePumpTask = nil
             self.flushWrites()
         }
+    }
+
+    /// Stops the link watchdog; called when the rider turns the link off.
+    private func stopLinkWatchdog() {
+        linkWatchdogTask?.cancel()
+        linkWatchdogTask = nil
+        linkDownSinceMs = 0
+    }
+
+    /// No BLE session for 45 s means the normal ladder is not going to recover:
+    /// a cancelled connect can stay pending inside CoreBluetooth, and the
+    /// peripheral object keeps failing even after the display is power cycled.
+    /// Rebuilding the manager is the only reset the rider cannot do from the
+    /// handlebar. This runs at most once every 45 s.
+    private func startLinkWatchdog() {
+        guard linkWatchdogTask == nil else { return }
+        linkDownSinceMs = 0
+        linkWatchdogTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled, let self else { return }
+                guard self.shouldMaintainConnection else {
+                    self.linkDownSinceMs = 0
+                    continue
+                }
+                if self.protocolReady {
+                    self.linkDownSinceMs = 0
+                    continue
+                }
+                let now = Self.monotonicMs()
+                if self.linkDownSinceMs == 0 {
+                    self.linkDownSinceMs = now
+                    continue
+                }
+                if now &- self.linkDownSinceMs < 45_000 { continue }
+                self.linkDownSinceMs = now
+                self.trace("link watchdog: no session for 45 s; rebuilding the central")
+                self.hardResetBluetoothStack()
+            }
+        }
+    }
+
+    private func hardResetBluetoothStack() {
+        guard shouldMaintainConnection else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        connectionTimeoutTask?.cancel()
+        connectionTimeoutTask = nil
+        scanRestartTask?.cancel()
+        scanRestartTask = nil
+        cancelTransportTeardown()
+        peripheral?.delegate = nil
+        peripheral = nil
+        clearProtocolState()
+        central.stopScan()
+        // The cached identifier may belong to a link that CoreBluetooth can no
+        // longer reach; force discovery of whatever is advertising now.
+        UserDefaults.standard.removeObject(forKey: Self.knownPeripheralKey)
+        central.delegate = nil
+        requiresFreshDiscovery = true
+        allowsStateRestoration = false
+        snapshot.connection = .scanning
+        central = CBCentralManager(
+            delegate: self,
+            queue: .main,
+            options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restorationID]
+        )
     }
 
     private func scheduleReconnect() {
