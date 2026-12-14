@@ -69,6 +69,7 @@ final class AppModel: ObservableObject {
     @Published var displaySettings: DisplaySettingsState
     @Published private(set) var isUpdatingGateway = false
     private var runtime: SharedNavigationRuntime?
+    private var endingNavigation = false
     private var placeSearchTask: Task<Void, Never>?
     private var routePreviewTask: Task<Void, Never>?
     private var routePreviewRequestID: UInt32 = 1
@@ -624,7 +625,11 @@ final class AppModel: ObservableObject {
     func stopNavigation() {
         resetArrivalStop()
         clearNavigationSession()
+        // Flag the closing snapshot so bind() sends it ahead of queued riding
+        // updates instead of letting it wait behind the 200 ms coalescing.
+        endingNavigation = true
         runtime?.stop()
+        endingNavigation = false
         runtime = nil
         isNavigationActive = false
         isDemoActive = false
@@ -756,7 +761,11 @@ final class AppModel: ObservableObject {
             if snapshot.stateName == "navigating" || snapshot.stateName == "arrived" {
                 self?.navigationFailure = nil
             }
-            self?.bluetooth.sendNavigationSnapshot(snapshot)
+            if self?.endingNavigation == true {
+                self?.bluetooth.sendNavigationEndSnapshot(snapshot)
+            } else {
+                self?.bluetooth.sendNavigationSnapshot(snapshot)
+            }
             if snapshot.stateName == "arrived" {
                 self?.scheduleArrivalStopIfNeeded()
             }

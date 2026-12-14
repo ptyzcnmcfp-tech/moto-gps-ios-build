@@ -355,6 +355,21 @@ final class ESP32BLECentral: NSObject {
         snapshot = BLEDeviceSnapshot(connection: .idle)
     }
 
+    /// Ends the trip on the display with the highest priority available.
+    ///
+    /// The normal path coalesces to one frame per 200 ms and queues behind
+    /// whatever is already waiting, so ending navigation right at the
+    /// destination could leave the display riding a stale snapshot until its
+    /// 20-minute silence timeout. This puts the end frame at the head of the
+    /// queue and repeats it, so one lost write cannot swallow the ending.
+    func sendNavigationEndSnapshot(_ state: MotoNavCoreSnapshot) {
+        pendingNavigationState = state
+        navigationTransmitTask?.cancel()
+        navigationTransmitTask = nil
+        lastNavigationTransmitAtMs = 0
+        flushPendingNavigationState(repeats: 3, urgent: true)
+    }
+
     func sendNavigationSnapshot(_ state: MotoNavCoreSnapshot) {
         pendingNavigationState = state
         scheduleNavigationTransmit()
@@ -1028,7 +1043,7 @@ final class ESP32BLECentral: NSObject {
         }
     }
 
-    private func flushPendingNavigationState() {
+    private func flushPendingNavigationState(repeats: Int = 1, urgent: Bool = false) {
         guard protocolReady,
               let codec,
               let state = pendingNavigationState
@@ -1062,7 +1077,10 @@ final class ESP32BLECentral: NSObject {
                     )
                 }
             )
-            let didResetQueue = try send(frames)
+            let didResetQueue = try send(
+                repeats > 1 ? Array(repeating: frames, count: repeats).flatMap { $0 } : frames,
+                urgent: urgent
+            )
             if geometryRequired {
                 lastRouteGeometryTransmitAtMs = Self.monotonicMs()
             }
@@ -1274,11 +1292,11 @@ final class ESP32BLECentral: NSObject {
         linkDownSinceMs = 0
     }
 
-    /// No BLE session for 45 s means the normal ladder is not going to recover:
+    /// No frames for 24 s means the normal ladder is not going to recover:
     /// a cancelled connect can stay pending inside CoreBluetooth, and the
     /// peripheral object keeps failing even after the display is power cycled.
     /// Rebuilding the manager is the only reset the rider cannot do from the
-    /// handlebar. This runs at most once every 45 s.
+    /// handlebar. This runs at most once every 24 s.
     private func startLinkWatchdog() {
         guard linkWatchdogTask == nil else { return }
         linkDownSinceMs = 0
@@ -1290,18 +1308,26 @@ final class ESP32BLECentral: NSObject {
                     self.linkDownSinceMs = 0
                     continue
                 }
-                if self.protocolReady {
+                // Healthy means frames are actually arriving. `protocolReady`
+                // alone is not enough: a session that outlived a display reboot
+                // can stay "ready" while every write goes into a dead handle,
+                // and that stale-true flag used to reset this timer forever --
+                // which is the "app cannot reconnect until the route changes"
+                // report.
+                let now = Self.monotonicMs()
+                let hearingDevice = self.lastValidDeviceFrameAtMs > 0
+                    && now &- self.lastValidDeviceFrameAtMs < 8_000
+                if self.protocolReady, hearingDevice {
                     self.linkDownSinceMs = 0
                     continue
                 }
-                let now = Self.monotonicMs()
                 if self.linkDownSinceMs == 0 {
                     self.linkDownSinceMs = now
                     continue
                 }
-                if now &- self.linkDownSinceMs < 45_000 { continue }
+                if now &- self.linkDownSinceMs < 24_000 { continue }
                 self.linkDownSinceMs = now
-                self.trace("link watchdog: no session for 45 s; rebuilding the central")
+                self.trace("link watchdog: 24 s without a frame from the display; rebuilding the central")
                 self.hardResetBluetoothStack()
             }
         }
