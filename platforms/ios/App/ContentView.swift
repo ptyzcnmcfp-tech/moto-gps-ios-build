@@ -475,6 +475,14 @@ struct ContentView: View {
                 .padding(.vertical, 18)
             }
             .listRowBackground(Color.clear)
+            if let warning = model.lockScreenWarning {
+                Section {
+                    Label(warning, systemImage: "lock.slash")
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
             Section {
                 Label {
                     VStack(alignment: .leading, spacing: 5) {

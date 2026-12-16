@@ -246,6 +246,12 @@ final class ESP32BLECentral: NSObject {
     private var codec: MotoBLEProtocolCodec?
     private var handshake: BLEHandshakeGate?
     private var pendingNavigationState: MotoNavCoreSnapshot?
+    /// The guidance the display is supposed to be showing right now. Kept
+    /// separately from `pendingNavigationState`, which the transmit path
+    /// consumes, so a return from the background can repaint the screen
+    /// without replaying a stale snapshot after the ride ended.
+    private var retainedNavigationState: MotoNavCoreSnapshot?
+    private var foregroundProbeTask: Task<Void, Never>?
     private var routeTrafficLightCount: UInt8 = 0
     private var pendingMediaState: PhoneMediaState?
     private var pendingDisplaySettings: PendingDisplaySettings?
@@ -352,7 +358,65 @@ final class ESP32BLECentral: NSObject {
         }
         self.peripheral = nil
         clearProtocolState()
+        retainedNavigationState = nil
         snapshot = BLEDeviceSnapshot(connection: .idle)
+    }
+
+    /// Called when the App returns to the foreground.
+    ///
+    /// iOS can suspend the App while Core Bluetooth still holds the link, and
+    /// the display keeps sending heartbeats nobody answers meanwhile, so it may
+    /// already believe the phone is gone. Push the retained state again at once,
+    /// then rebuild the session within seconds if the display stays silent
+    /// instead of waiting for the 24 s link watchdog.
+    func resumeAfterForeground() {
+        guard shouldMaintainConnection else { return }
+        switch central.state {
+        case .poweredOn:
+            break
+        case .unknown, .resetting:
+            return
+        default:
+            connect()
+            return
+        }
+        guard peripheral != nil else {
+            connectKnownPeripheralOrScan()
+            return
+        }
+        if let retained = retainedNavigationState {
+            pendingNavigationState = retained
+            flushPendingNavigationState(repeats: 2, urgent: true)
+        }
+        flushPendingMediaState()
+        flushPendingWeatherSnapshot()
+        flushPendingDisplaySettings()
+        flushPendingMapScene()
+        armForegroundProbe()
+    }
+
+    private func armForegroundProbe() {
+        foregroundProbeTask?.cancel()
+        let baseline = lastValidDeviceFrameAtMs
+        foregroundProbeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self else { return }
+            self.foregroundProbeTask = nil
+            guard self.shouldMaintainConnection else { return }
+            if self.protocolReady, self.lastValidDeviceFrameAtMs != baseline {
+                return
+            }
+            // Suspension freezes these timestamps too, so judge by the clock as
+            // well: a display heard from within the last few seconds is alive.
+            let now = Self.monotonicMs()
+            if self.lastValidDeviceFrameAtMs > 0,
+               now &- self.lastValidDeviceFrameAtMs < 8_000
+            {
+                return
+            }
+            self.trace("foreground probe: display silent after unlock; rebuilding the central")
+            self.hardResetBluetoothStack()
+        }
     }
 
     /// Ends the trip on the display with the highest priority available.
@@ -364,6 +428,9 @@ final class ESP32BLECentral: NSObject {
     /// queue and repeats it, so one lost write cannot swallow the ending.
     func sendNavigationEndSnapshot(_ state: MotoNavCoreSnapshot) {
         pendingNavigationState = state
+        // The trip is over: nothing may be replayed onto the display later, or
+        // a return from the background would resurrect guidance on the panel.
+        retainedNavigationState = nil
         navigationTransmitTask?.cancel()
         navigationTransmitTask = nil
         lastNavigationTransmitAtMs = 0
@@ -372,6 +439,7 @@ final class ESP32BLECentral: NSObject {
 
     func sendNavigationSnapshot(_ state: MotoNavCoreSnapshot) {
         pendingNavigationState = state
+        retainedNavigationState = state
         scheduleNavigationTransmit()
     }
 

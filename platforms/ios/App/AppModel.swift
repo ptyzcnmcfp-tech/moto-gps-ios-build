@@ -2,6 +2,7 @@ import Combine
 import CoreLocation
 import Foundation
 import MotoNavigationCore
+import UIKit
 
 /// Survives a cold launch. iOS may reclaim a backgrounded navigation app when
 /// the rider stops for a while; without this record the relaunched app came up
@@ -44,6 +45,11 @@ final class AppModel: ObservableObject {
     private let bluetooth = ESP32BLECentral()
     private let liveLocation = CoreLocationNavigationSource()
     private let searchLocation = SearchLocationBiasSource()
+    /// Keeps the App alive once the screen locks during a ride.
+    private let backgroundKeepAlive = BackgroundKeepAlive()
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    /// Shown on the ride screen when the phone would stop guiding after a lock.
+    @Published private(set) var lockScreenWarning: String?
     private var liveRouteProvider: AmapGatewayRouteProvider
     private var placeProvider: AmapGatewayPlaceProvider
     private let mediaController = AppleMusicRemoteController()
@@ -189,6 +195,7 @@ final class AppModel: ObservableObject {
         bluetooth.connect()
         updateDisplaySettings(displaySettings)
         restoreActiveNavigationIfPossible()
+        installLifecycleObservers()
 
         #if DEBUG
         // Command-line-only hook for a repeatable phone-to-round-screen smoke
@@ -207,6 +214,87 @@ final class AppModel: ObservableObject {
         weatherRefreshTask?.cancel()
         arrivalStopTask?.cancel()
         restoreNavigationTask?.cancel()
+        for observer in lifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    // MARK: - Screen lock / background
+
+    /// iOS stops the in-process frame tasks as soon as the App is suspended, so
+    /// a locked phone used to stall the round display even though the ride was
+    /// still running. Holding Core Location plus a background task keeps the
+    /// process resident, and every unlock re-syncs the display immediately
+    /// instead of waiting for the 24 s link watchdog.
+    private func installLifecycleObservers() {
+        let center = NotificationCenter.default
+        lifecycleObservers.append(
+            center.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleDidEnterBackground() }
+            })
+        lifecycleObservers.append(
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in self?.handleDidBecomeActive() }
+            })
+    }
+
+    private func handleDidEnterBackground() {
+        updateLockScreenWarning()
+        guard isNavigationActive else { return }
+        backgroundKeepAlive.start()
+    }
+
+    private func handleDidBecomeActive() {
+        backgroundKeepAlive.stop()
+        updateLockScreenWarning()
+        updateIdleTimer()
+        // Repaint the display right away: while the App was suspended it kept
+        // sending heartbeats that nobody answered, so it may already believe the
+        // phone is gone.
+        bluetooth.resumeAfterForeground()
+        // Retained snapshots are consumed once they are written, so re-push the
+        // ambient state that has no periodic sender of its own.
+        if let forecast = latestWeather {
+            bluetooth.sendWeatherSnapshot(makeWeatherSnapshotInput(forecast))
+        }
+        updateDisplaySettings(displaySettings)
+    }
+
+    /// The phone sits on the handlebar clamp for the whole ride, so keep its
+    /// screen awake. Letting it lock used to interrupt GPS, the Bluetooth write
+    /// pump and the frame stream at the same moment.
+    private func updateIdleTimer() {
+        let shouldStayAwake =
+            isNavigationActive && UIApplication.shared.applicationState == .active
+        guard UIApplication.shared.isIdleTimerDisabled != shouldStayAwake else { return }
+        UIApplication.shared.isIdleTimerDisabled = shouldStayAwake
+    }
+
+    private func updateLockScreenWarning() {
+        guard isNavigationActive else {
+            lockScreenWarning = nil
+            return
+        }
+        lockScreenWarning =
+            backgroundKeepAlive.isEffective
+            ? nil
+            : "锁屏后导航会暂停：请到「设置 › 隐私与安全性 › 定位服务 › MOTO GPS」把权限改成“始终”"
+    }
+
+    private func refreshRideLifecycle() {
+        updateIdleTimer()
+        updateLockScreenWarning()
+        if !isNavigationActive {
+            backgroundKeepAlive.stop()
+        }
     }
 
     var isGatewayConfigured: Bool {
@@ -592,6 +680,7 @@ final class AppModel: ObservableObject {
         } else {
             saveNavigationSession(selectedPlace)
         }
+        refreshRideLifecycle()
     }
 
     func startDemoNavigation() {
@@ -620,6 +709,7 @@ final class AppModel: ObservableObject {
             isDemoActive = false
             self.runtime = nil
         }
+        refreshRideLifecycle()
     }
 
     func stopNavigation() {
@@ -628,8 +718,19 @@ final class AppModel: ObservableObject {
         // Flag the closing snapshot so bind() sends it ahead of queued riding
         // updates instead of letting it wait behind the 200 ms coalescing.
         endingNavigation = true
+        // The end frames are urgent and repeated, but a lock screen right at the
+        // destination suspends the App before they leave. Hold an assertion for
+        // the burst instead of losing the closing frame.
+        let assertion = UIApplication.shared.beginBackgroundTask(
+            withName: "moto.end.navigation")
         runtime?.stop()
         endingNavigation = false
+        if assertion != .invalid {
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                UIApplication.shared.endBackgroundTask(assertion)
+            }
+        }
         runtime = nil
         isNavigationActive = false
         isDemoActive = false
@@ -639,6 +740,7 @@ final class AppModel: ObservableObject {
         // on route preview with no obvious way back to the home/search screen.
         // Match the web shell: end → back to destination search.
         clearDestination()
+        refreshRideLifecycle()
     }
 
     func selectRoutePreview(_ id: String) {
