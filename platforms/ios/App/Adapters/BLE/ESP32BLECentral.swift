@@ -863,6 +863,18 @@ final class ESP32BLECentral: NSObject {
                 }
                 if let pendingNavigationState {
                     sendNavigationSnapshot(pendingNavigationState)
+                } else if let retained = retainedNavigationState {
+                    // A reconnection in the foreground never passes through
+                    // `resumeAfterForeground()`, and the last snapshot was
+                    // consumed the moment its write went into the queue. If the
+                    // link dropped at that instant - or the App sat idle without
+                    // a fresh fix - the display came back to a session that had
+                    // never been told about the destination: it stayed on the
+                    // weather page and would not reopen navigation until a
+                    // reroute happened to force a new frame. Replay the trip the
+                    // App is still running so guidance resumes on its own.
+                    pendingNavigationState = retained
+                    flushPendingNavigationState(repeats: 2, urgent: true)
                 }
                 flushPendingMediaState()
                 flushPendingDisplaySettings()
