@@ -31,6 +31,8 @@ notes_path="$output_dir/MOTO-GPS-$version-$build_number-release.txt"
   echo "in_app_version: 我的圆屏 -> 手机 App 版本"
   echo "changes:"
   echo "  - 蓝牙重连后自动重放当前导航，圆屏不再停在天气页、可自行回到导航页"
+  echo "  - 锁屏后台也能自动连回圆屏：圆屏重启后无需再手动打开 App"
+  echo "  - 连接超时 8 s -> 20 s，等圆屏重启完成再放弃"
 } > "$notes_path"
 (cd "$output_dir" && shasum -a 256 "$(basename "$ipa_path")" > SHA256SUMS.txt)
 echo "Unsigned IPA: $ipa_path"

@@ -265,6 +265,12 @@ final class ESP32BLECentral: NSObject {
     private var mapSceneDelivery = BLEMapSceneDelivery()
     private var mapSceneFinalFrame: Data?
     private var shouldMaintainConnection = false
+
+    /// True while the App wants a link to the panel, whether or not the radio
+    /// currently has one. The keep-alive is keyed off this instead of an active
+    /// trip: a locked phone that is merely paired must still answer the panel
+    /// when it reboots and starts advertising again.
+    var isMaintainingLink: Bool { shouldMaintainConnection }
     private var protocolReady = false
     private var peerCapabilities: UInt32 = 0
     private var transportTeardown = BLETransportTeardown()
@@ -648,7 +654,12 @@ final class ESP32BLECentral: NSObject {
     private func scheduleConnectionTimeout(for candidate: CBPeripheral) {
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = Task { @MainActor [weak self, weak candidate] in
-            try? await Task.sleep(for: .seconds(8))
+            // A panel that was power-cycled needs ~6 s to boot and advertise,
+            // and a background connect request may be granted late. Eight
+            // seconds reaped the request before the display could answer, which
+            // is what left a rebooted panel unreachable until the App was
+            // brought to the foreground.
+            try? await Task.sleep(for: .seconds(20))
             guard !Task.isCancelled,
                   let self,
                   let candidate,
@@ -658,8 +669,10 @@ final class ESP32BLECentral: NSObject {
             else { return }
 
             // A stale retrievePeripherals result can otherwise remain pending
-            // indefinitely and prevent discovery of a replacement device.
-            UserDefaults.standard.removeObject(forKey: Self.knownPeripheralKey)
+            // indefinitely and prevent discovery of a replacement device. Keep
+            // the identifier though: the panel usually comes back under the same
+            // identity, and a backgrounded App can only reconnect through a
+            // known-peripheral connect request.
             self.recoverFromTransportError("连接设备超时，正在重新扫描")
         }
     }

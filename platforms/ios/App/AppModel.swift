@@ -248,7 +248,13 @@ final class AppModel: ObservableObject {
 
     private func handleDidEnterBackground() {
         updateLockScreenWarning()
-        guard isNavigationActive else { return }
+        // Hold the process while a ride is running, and also whenever the panel
+        // is still paired without one. Suspending on lock is what made a
+        // rebooted round display look unreachable until the App was reopened:
+        // Core Bluetooth only reconnects from a live process (or a pending
+        // connect request), and the location stream is the residency this App
+        // is entitled to.
+        guard isNavigationActive || bluetooth.isMaintainingLink else { return }
         backgroundKeepAlive.start()
     }
 
