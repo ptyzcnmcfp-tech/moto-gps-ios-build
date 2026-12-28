@@ -97,8 +97,8 @@ struct CMAWeatherService: WeatherForecastFetching {
             fallbackCode: daytimeCode,
             calendar: calendar)
 
-        let days: [WeatherDayForecast] = daily.enumerated().map { index, day in
-            let dateString = normalizeDate(day.date) ?? todayKey
+        let days: [WeatherDayForecast] = daily.enumerated().compactMap { index, day in
+            guard let dateString = normalizeDate(day.date) else { return nil }
             let label = dayLabel(dateString: dateString, index: index)
             return WeatherDayForecast(
                 id: dateString,
