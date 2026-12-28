@@ -546,6 +546,14 @@ Error validate(const WeatherSnapshot& value) {
       }
     }
   }
+  if (value.rain_ring_count > kWeatherRainRingCapacity) {
+    return Error::TooManyItems;
+  }
+  for (std::size_t index = 0; index < value.rain_ring_count; ++index) {
+    if (value.rain_ring_probability[index] > 100U) {
+      return Error::OutOfRange;
+    }
+  }
   return Error::None;
 }
 
@@ -745,6 +753,11 @@ BytesResult encode_payload(const T& value) {
       writer.u8(static_cast<std::uint8_t>(value.day_low_temperature_c[index]));
       writer.u8(value.day_precipitation_probability[index]);
       writer.u8(value.day_weather_code[index]);
+    }
+    // Optional trailing rain ring: count + fixed 12 probability slots.
+    writer.u8(value.rain_ring_count);
+    for (std::size_t index = 0; index < kWeatherRainRingCapacity; ++index) {
+      writer.u8(value.rain_ring_probability[index]);
     }
   } else if constexpr (std::is_same_v<T, TimeSync>) {
     writer.u32(value.unix_seconds);
@@ -1093,6 +1106,15 @@ MessageResult decode_weather_snapshot(ByteView payload) {
       value.day_low_temperature_c[index] = static_cast<std::int8_t>(reader.u8());
       value.day_precipitation_probability[index] = reader.u8();
       value.day_weather_code[index] = reader.u8();
+    }
+    // Optional 12-hour rain-ring trailer (count + 12 bytes).
+    if (reader.remaining() >= 1U + kWeatherRainRingCapacity) {
+      const std::uint8_t requested_count = reader.u8();
+      for (std::size_t index = 0; index < kWeatherRainRingCapacity; ++index) {
+        value.rain_ring_probability[index] = reader.u8();
+      }
+      value.rain_ring_count =
+          std::min<std::uint8_t>(requested_count, kWeatherRainRingCapacity);
     }
     reader.require_end();
   }

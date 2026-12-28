@@ -470,6 +470,11 @@ final class AppModel: ObservableObject {
             return item
         }
         input.days = Array(days)
+
+        // 外缘 12 段降水环：next24Hours 从当前小时开始，取前 12 个概率。
+        input.rainRingProbabilities = forecast.next24Hours.prefix(12).map {
+            NSNumber(value: Self.clampedProbability($0.precipitationProbability))
+        }
         return input
     }
 

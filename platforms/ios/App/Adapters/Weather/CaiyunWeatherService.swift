@@ -41,7 +41,7 @@ struct CaiyunWeatherService: WeatherForecastFetching {
 
         var request = URLRequest(url: components.url!)
         request.timeoutInterval = 12
-        request.setValue("MOTO-GPS/0.4.13", forHTTPHeaderField: "User-Agent")
+        request.setValue("MOTO-GPS/0.4.14", forHTTPHeaderField: "User-Agent")
         request.setValue("zh-CN", forHTTPHeaderField: "Accept-Language")
 
         let data: Data

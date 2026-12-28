@@ -108,6 +108,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSString *districtLabel;
 @property(nonatomic, copy) NSArray<MotoBLEWeatherHourInput *> *hours;
 @property(nonatomic, copy) NSArray<MotoBLEWeatherDayInput *> *days;
+/// 12 个 0-100 降水概率，供圆屏外缘色环；元素为 NSNumber。
+@property(nonatomic, copy) NSArray<NSNumber *> *rainRingProbabilities;
 @end
 
 @interface MotoBLETimeSyncInput : NSObject

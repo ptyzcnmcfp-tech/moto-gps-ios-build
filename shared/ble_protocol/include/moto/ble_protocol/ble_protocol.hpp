@@ -586,6 +586,8 @@ struct DisplaySettings {
 
 constexpr std::size_t kWeatherHourCapacity = 4;
 constexpr std::size_t kWeatherDayCapacity = 2;
+// 外缘降水环的 12 个小时概率，作为天气帧的可选尾部扩展。
+constexpr std::size_t kWeatherRainRingCapacity = 12;
 constexpr std::size_t kWeatherDayLabelBytes = 16;
 constexpr std::size_t kWeatherHourLabelBytes = 6;
 // UTF-8 place names shown at the top of the round display's weather page.
@@ -612,6 +614,11 @@ struct WeatherSnapshot {
   std::array<std::int8_t, kWeatherDayCapacity> day_low_temperature_c{};
   std::array<std::uint8_t, kWeatherDayCapacity> day_precipitation_probability{};
   std::array<std::uint8_t, kWeatherDayCapacity> day_weather_code{};
+  // Optional trailing 12-hour precipitation ring. Older receivers ignore the
+  // extra bytes; the firmware decoder leaves count at 0 when absent.
+  std::uint8_t rain_ring_count = 0;
+  std::array<std::uint8_t, kWeatherRainRingCapacity>
+      rain_ring_probability{};
 
   bool operator==(const WeatherSnapshot& rhs) const noexcept;
 };
