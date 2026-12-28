@@ -244,16 +244,18 @@ moto::ble::WeatherSnapshot WeatherSnapshotFromInput(
     weather.day_weather_code[index] = day.weatherCode;
   }
 
-  weather.rain_ring_count = static_cast<std::uint8_t>(
-      std::min<NSUInteger>(input.rainRingProbabilities.count,
-                           moto::ble::kWeatherRainRingCapacity));
-  for (std::size_t index = 0;
-       index < moto::ble::kWeatherRainRingCapacity; ++index) {
-    if (index < weather.rain_ring_count) {
-      weather.rain_ring_probability[index] =
-          [input.rainRingProbabilities[index] unsignedCharValue];
-    } else {
-      weather.rain_ring_probability[index] = 0;
+  if (input.rainRingEnabled) {
+    weather.rain_ring_count = static_cast<std::uint8_t>(
+        std::min<NSUInteger>(input.rainRingProbabilities.count,
+                             moto::ble::kWeatherRainRingCapacity));
+    for (std::size_t index = 0;
+         index < moto::ble::kWeatherRainRingCapacity; ++index) {
+      if (index < weather.rain_ring_count) {
+        weather.rain_ring_probability[index] =
+            [input.rainRingProbabilities[index] unsignedCharValue];
+      } else {
+        weather.rain_ring_probability[index] = 0;
+      }
     }
   }
   return weather;
@@ -467,6 +469,7 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
     _hours = @[];
     _days = @[];
     _rainRingProbabilities = @[];
+    _rainRingEnabled = NO;
   }
   return self;
 }

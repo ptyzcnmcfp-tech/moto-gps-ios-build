@@ -754,10 +754,14 @@ BytesResult encode_payload(const T& value) {
       writer.u8(value.day_precipitation_probability[index]);
       writer.u8(value.day_weather_code[index]);
     }
-    // Optional trailing rain ring: count + fixed 12 probability slots.
-    writer.u8(value.rain_ring_count);
-    for (std::size_t index = 0; index < kWeatherRainRingCapacity; ++index) {
-      writer.u8(value.rain_ring_probability[index]);
+    // Optional trailing rain ring. Only emitted when present (count > 0), so
+    // peers that predate the extension see the exact original frame length and
+    // their strict require_end() check still passes.
+    if (value.rain_ring_count > 0U) {
+      writer.u8(value.rain_ring_count);
+      for (std::size_t index = 0; index < kWeatherRainRingCapacity; ++index) {
+        writer.u8(value.rain_ring_probability[index]);
+      }
     }
   } else if constexpr (std::is_same_v<T, TimeSync>) {
     writer.u32(value.unix_seconds);

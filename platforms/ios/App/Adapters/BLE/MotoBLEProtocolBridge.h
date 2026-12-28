@@ -110,6 +110,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSArray<MotoBLEWeatherDayInput *> *days;
 /// 12 个 0-100 降水概率，供圆屏外缘色环；元素为 NSNumber。
 @property(nonatomic, copy) NSArray<NSNumber *> *rainRingProbabilities;
+/// 仅当对端固件声明支持降水环尾部时由发送层置 YES；NO 时不写扩展字节。
+@property(nonatomic) BOOL rainRingEnabled;
 @end
 
 @interface MotoBLETimeSyncInput : NSObject

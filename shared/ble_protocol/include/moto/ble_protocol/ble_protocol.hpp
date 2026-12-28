@@ -282,6 +282,8 @@ enum Capability : std::uint32_t {
   CapabilityWeatherSnapshot = 1U << 9U,
   CapabilityTimeSync = 1U << 10U,
   CapabilityIncomingCall = 1U << 11U,
+  // Weather snapshot trailer with 12 hourly precipitation probabilities.
+  CapabilityWeatherRainRing = 1U << 12U,
 };
 
 struct ConnectionStatus {
