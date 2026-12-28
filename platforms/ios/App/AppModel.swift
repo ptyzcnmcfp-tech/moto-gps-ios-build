@@ -54,7 +54,9 @@ final class AppModel: ObservableObject {
     private var placeProvider: AmapGatewayPlaceProvider
     private let mediaController = AppleMusicRemoteController()
     private let incomingCalls = IncomingCallWatcher()
-    private let weatherService = OpenMeteoWeatherService()
+    private let weatherService: WeatherForecastFetching = CompositeWeatherService(
+        primary: CMAWeatherService(),
+        fallback: OpenMeteoWeatherService())
     private var weatherRefreshTask: Task<Void, Never>?
     private var latestWeather: WeatherForecast?
     // Reverse-geocoded captions for the round display's weather header.
