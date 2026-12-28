@@ -55,8 +55,10 @@ final class AppModel: ObservableObject {
     private let mediaController = AppleMusicRemoteController()
     private let incomingCalls = IncomingCallWatcher()
     private let weatherService: WeatherForecastFetching = CompositeWeatherService(
-        primary: CMAWeatherService(),
-        fallback: OpenMeteoWeatherService())
+        primary: CaiyunWeatherService(),
+        fallback: CompositeWeatherService(
+            primary: CMAWeatherService(),
+            fallback: OpenMeteoWeatherService()))
     private var weatherRefreshTask: Task<Void, Never>?
     private var latestWeather: WeatherForecast?
     // Reverse-geocoded captions for the round display's weather header.
@@ -351,15 +353,19 @@ final class AppModel: ObservableObject {
             bluetooth.sendWeatherSnapshot(makeWeatherSnapshotInput(forecast))
         }
         // Every connection re-anchors the four hour columns to the current
-        // hour, refreshes the two-day block and re-sends the clock. Waiting for
-        // a GPS fix or for the 15 minute cycle leaves stale columns on screen
-        // for minutes, so refresh immediately and fall back to the persisted
-        // coordinate while a fresh fix is pending.
+        // hour, but BLE supervision timeouts can cause several reconnects per
+        // minute. When a successful snapshot is younger than 10 minutes the
+        // retained copy above is enough: do not spend a weather API call on
+        // every reconnect. A missing refresh task (cold path) still starts.
         refreshWeatherOnNextFix = searchLocation.latestPoint == nil
         if refreshWeatherOnNextFix {
             searchLocation.refresh()
         }
-        refreshWeather()
+        let weatherThrottled = latestWeather != nil
+            && Date().timeIntervalSince(lastWeatherRefreshAt) < 10 * 60
+        if !weatherThrottled || weatherRefreshTask == nil {
+            refreshWeather()
+        }
     }
 
     func refreshWeather() {
@@ -382,7 +388,10 @@ final class AppModel: ObservableObject {
                     guard !Task.isCancelled else { return }
                     self.bluetooth.sendWeatherSnapshot(
                         self.makeWeatherSnapshotInput(forecast))
-                    try? await Task.sleep(for: .seconds(900))
+                    // Weather changes slowly and the free Caiyun quota is
+                    // annual; 20 minutes keeps the panel fresh without burning
+                    // calls on a long connected ride.
+                    try? await Task.sleep(for: .seconds(1200))
                 } catch {
                     // Keep the last valid snapshot on the round display. A short
                     // retry avoids waiting an hour after a cold start, temporary
