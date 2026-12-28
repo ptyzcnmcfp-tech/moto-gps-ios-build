@@ -73,28 +73,29 @@ struct CMAWeatherService: WeatherForecastFetching {
         }
 
         let calendar = shanghaiCalendar()
-        let todayKey = dayKey(for: Date(), calendar: calendar)
         let currentHour = calendar.component(.hour, from: Date())
         let daytimeCode = (currentHour >= 6 && currentHour < 18)
             ? daily.first?.dayCode
             : daily.first?.nightCode
         let currentCode = slots.first?.code ?? daytimeCode
+        let currentPrecipitationMM = now.precipitation
         let currentProbability = probability(
             code: currentCode,
-            precipitationMM: slots.first?.precipitationMM)
+            precipitationMM: currentPrecipitationMM
+                ?? slots.first?.precipitationMM)
 
-        let hours: [WeatherHourForecast] = slots.prefix(4).enumerated().map { index, slot in
-            WeatherHourForecast(
-                id: index,
-                timeString: "\(todayKey)T\(slot.label)",
-                hourLabel: slot.label,
-                temperature: slot.temperature ?? currentTemperature,
-                precipitationProbability: probability(
-                    code: slot.code,
-                    precipitationMM: slot.precipitationMM),
-                weatherCode: wmoCode(cmaCode: slot.code ?? daytimeCode)
-            )
-        }
+        // The CMA web table is a 3-hourly forecast while the round display's
+        // four columns (and the BLE contract inherited from Open-Meteo) are
+        // consecutive hours starting at the current hour. Resample onto that
+        // hourly grid with temperature interpolation so labels and values are
+        // not offset by 2-3 hours.
+        let hours = resampleHours(
+            slots: slots,
+            currentTemperature: currentTemperature,
+            currentCode: currentCode,
+            currentPrecipitationMM: currentPrecipitationMM,
+            fallbackCode: daytimeCode,
+            calendar: calendar)
 
         let days: [WeatherDayForecast] = daily.enumerated().map { index, day in
             let dateString = normalizeDate(day.date) ?? todayKey
@@ -398,6 +399,121 @@ struct CMAWeatherService: WeatherForecastFetching {
         return firstNumber(cellHTML)
     }
 
+    // MARK: - Hourly resampling
+
+    private struct HourAnchor {
+        let absoluteHour: Int
+        let temperature: Double
+        let code: Int?
+        let precipitationMM: Double?
+    }
+
+    private func parseHourLabel(_ label: String) -> Int? {
+        guard let first = label.split(separator: ":").first,
+              let hour = Int(first) else { return nil }
+        return hour
+    }
+
+    /// Resamples the 3-hourly CMA table onto 24 consecutive hourly buckets
+    /// starting at the current hour. Temperature is linearly interpolated
+    /// between forecast anchors; weather code and rainfall take the nearest
+    /// forecast slot. The live observation anchors the current hour.
+    private func resampleHours(
+        slots: [HourSlot],
+        currentTemperature: Double,
+        currentCode: Int?,
+        currentPrecipitationMM: Double?,
+        fallbackCode: Int?,
+        calendar: Calendar
+    ) -> [WeatherHourForecast] {
+        let currentHourOfDay = calendar.component(.hour, from: Date())
+        let currentAbs = currentHourOfDay
+
+        // "HH:mm" columns are converted to hours counted from today 00:00,
+        // rolling forward whenever the table passes midnight.
+        var forecastAnchors: [HourAnchor] = []
+        var cursor = currentAbs - 1
+        for slot in slots {
+            guard let hour = parseHourLabel(slot.label),
+                  let temperature = slot.temperature else { continue }
+            var absolute = hour
+            while absolute <= cursor { absolute += 24 }
+            cursor = absolute
+            forecastAnchors.append(HourAnchor(
+                absoluteHour: absolute,
+                temperature: temperature,
+                code: slot.code,
+                precipitationMM: slot.precipitationMM))
+        }
+
+        let observation = HourAnchor(
+            absoluteHour: currentAbs,
+            temperature: currentTemperature,
+            code: currentCode,
+            precipitationMM: currentPrecipitationMM)
+
+        var anchors: [HourAnchor] = [observation]
+        anchors.append(contentsOf: forecastAnchors.filter {
+            $0.absoluteHour > currentAbs
+        })
+        anchors.sort { $0.absoluteHour < $1.absoluteHour }
+
+        let currentHourDate = calendar.date(
+            bySettingHour: currentHourOfDay, minute: 0, second: 0, of: Date()) ?? Date()
+        let isoFormatter = DateFormatter()
+        isoFormatter.locale = Locale(identifier: "en_US_POSIX")
+        isoFormatter.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        isoFormatter.timeZone = timeZone
+
+        return (0 ..< 24).map { offset in
+            let target = currentAbs + offset
+            let sampled = sampleHour(target: target, anchors: anchors)
+            let date = calendar.date(
+                byAdding: .hour, value: offset, to: currentHourDate) ?? currentHourDate
+            let label = String(format: "%02d:00", target % 24)
+            return WeatherHourForecast(
+                id: offset,
+                timeString: isoFormatter.string(from: date),
+                hourLabel: label,
+                temperature: sampled.temperature,
+                precipitationProbability: probability(
+                    code: sampled.code ?? fallbackCode,
+                    precipitationMM: sampled.precipitationMM),
+                weatherCode: wmoCode(cmaCode: sampled.code ?? fallbackCode))
+        }
+    }
+
+    private func sampleHour(
+        target: Int,
+        anchors: [HourAnchor]
+    ) -> (temperature: Double, code: Int?, precipitationMM: Double?) {
+        guard let first = anchors.first, let last = anchors.last else {
+            return (0, nil, nil)
+        }
+        if target <= first.absoluteHour {
+            return (first.temperature, first.code, first.precipitationMM)
+        }
+        if target >= last.absoluteHour {
+            return (last.temperature, last.code, last.precipitationMM)
+        }
+        for index in 0 ..< (anchors.count - 1) {
+            let left = anchors[index]
+            let right = anchors[index + 1]
+            guard target >= left.absoluteHour,
+                  target <= right.absoluteHour else { continue }
+            let span = right.absoluteHour - left.absoluteHour
+            let ratio = span > 0
+                ? Double(target - left.absoluteHour) / Double(span)
+                : 0
+            let temperature = left.temperature
+                + (right.temperature - left.temperature) * ratio
+            // Phenomena are discrete: use the closer forecast slot.
+            let nearest = ratio >= 0.5 ? right : left
+            return (temperature, nearest.code, nearest.precipitationMM)
+        }
+        return (last.temperature, last.code, last.precipitationMM)
+    }
+
     // MARK: - Code / label mapping
 
     /// CMA site icon codes (`/static/img/w/icon/wN.png`) mapped to the WMO
@@ -479,14 +595,6 @@ struct CMAWeatherService: WeatherForecastFetching {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         return calendar
-    }
-
-    private func dayKey(for date: Date, calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.timeZone = timeZone
-        return formatter.string(from: date)
     }
 
     // MARK: - Station cache persistence
