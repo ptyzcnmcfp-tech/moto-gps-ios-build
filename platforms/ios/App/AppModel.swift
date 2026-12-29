@@ -475,6 +475,17 @@ final class AppModel: ObservableObject {
         input.rainRingProbabilities = forecast.next24Hours.prefix(12).map {
             NSNumber(value: Self.clampedProbability($0.precipitationProbability))
         }
+
+        // 天气页经纬度：复用天气/搜索定位，随天气低频帧下发给圆屏。
+        if let point = searchLocation.latestPoint ?? cachedWeatherPoint,
+           point.latitudeDeg.isFinite, point.longitudeDeg.isFinite,
+           abs(point.latitudeDeg) <= 90, abs(point.longitudeDeg) <= 180 {
+            input.hasGeo = true
+            input.latitudeE6 = Int32(clamping: Int64(
+                (point.latitudeDeg * 1_000_000).rounded()))
+            input.longitudeE6 = Int32(clamping: Int64(
+                (point.longitudeDeg * 1_000_000).rounded()))
+        }
         return input
     }
 

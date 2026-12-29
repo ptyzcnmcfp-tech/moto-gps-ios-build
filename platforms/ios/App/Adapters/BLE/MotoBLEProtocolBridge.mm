@@ -258,6 +258,14 @@ moto::ble::WeatherSnapshot WeatherSnapshotFromInput(
       }
     }
   }
+
+  // Geo trailer is gated twice: the sender only enables it for firmware that
+  // advertised CapabilityWeatherGeo, and a valid fix must actually exist.
+  if (input.geoEnabled && input.hasGeo) {
+    weather.has_geo = true;
+    weather.latitude_e6 = input.latitudeE6;
+    weather.longitude_e6 = input.longitudeE6;
+  }
   return weather;
 }
 

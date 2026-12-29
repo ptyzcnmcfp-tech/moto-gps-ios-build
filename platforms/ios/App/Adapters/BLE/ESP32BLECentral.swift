@@ -217,6 +217,7 @@ final class ESP32BLECentral: NSObject {
     private static let timeSyncCapability: UInt32 = 1 << 10
     private static let incomingCallCapability: UInt32 = 1 << 11
     private static let weatherRainRingCapability: UInt32 = 1 << 12
+    private static let weatherGeoCapability: UInt32 = 1 << 13
     private static let timeSyncIntervalMs: UInt64 = 30_000
 
     private struct RouteGeometrySignature: Equatable {
@@ -1241,6 +1242,8 @@ final class ESP32BLECentral: NSObject {
         // stay on the input so a later reconnect to a capable panel can send.
         weather.rainRingEnabled =
             peerCapabilities & Self.weatherRainRingCapability != 0
+        weather.geoEnabled =
+            peerCapabilities & Self.weatherGeoCapability != 0
 
         do {
             try send(codec.encodeWeatherSnapshot(weather))

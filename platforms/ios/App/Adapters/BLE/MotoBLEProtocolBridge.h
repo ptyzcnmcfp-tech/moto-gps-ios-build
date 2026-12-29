@@ -112,6 +112,12 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy) NSArray<NSNumber *> *rainRingProbabilities;
 /// 仅当对端固件声明支持降水环尾部时由发送层置 YES；NO 时不写扩展字节。
 @property(nonatomic) BOOL rainRingEnabled;
+/// 发送层按固件能力位决定是否允许写坐标尾部。
+@property(nonatomic) BOOL geoEnabled;
+/// 存在有效手机定位（WGS84）时为 YES。
+@property(nonatomic) BOOL hasGeo;
+@property(nonatomic) int32_t latitudeE6;
+@property(nonatomic) int32_t longitudeE6;
 @end
 
 @interface MotoBLETimeSyncInput : NSObject

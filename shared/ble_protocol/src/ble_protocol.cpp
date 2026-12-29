@@ -763,6 +763,12 @@ BytesResult encode_payload(const T& value) {
         writer.u8(value.rain_ring_probability[index]);
       }
     }
+    // Optional fixed-size geo trailer; presence is inferred from the exact
+    // remaining byte count on decode, so no extra tag byte is needed.
+    if (value.has_geo) {
+      writer.s32(value.latitude_e6);
+      writer.s32(value.longitude_e6);
+    }
   } else if constexpr (std::is_same_v<T, TimeSync>) {
     writer.u32(value.unix_seconds);
     writer.s32(value.timezone_offset_seconds);
@@ -1119,6 +1125,13 @@ MessageResult decode_weather_snapshot(ByteView payload) {
       }
       value.rain_ring_count =
           std::min<std::uint8_t>(requested_count, kWeatherRainRingCapacity);
+    }
+    // Optional geo trailer (two int32 E6 values). Match the exact size so a
+    // malformed/unknown future extension is not partially consumed.
+    if (reader.remaining() == kWeatherGeoBytes) {
+      value.latitude_e6 = reader.s32();
+      value.longitude_e6 = reader.s32();
+      value.has_geo = true;
     }
     reader.require_end();
   }

@@ -284,6 +284,8 @@ enum Capability : std::uint32_t {
   CapabilityIncomingCall = 1U << 11U,
   // Weather snapshot trailer with 12 hourly precipitation probabilities.
   CapabilityWeatherRainRing = 1U << 12U,
+  // Weather snapshot trailer with the phone GPS coordinates (lat/lon E6).
+  CapabilityWeatherGeo = 1U << 13U,
 };
 
 struct ConnectionStatus {
@@ -590,6 +592,8 @@ constexpr std::size_t kWeatherHourCapacity = 4;
 constexpr std::size_t kWeatherDayCapacity = 2;
 // 外缘降水环的 12 个小时概率，作为天气帧的可选尾部扩展。
 constexpr std::size_t kWeatherRainRingCapacity = 12;
+// Optional geo trailer: int32 latitude E6 + int32 longitude E6 (8 bytes).
+constexpr std::size_t kWeatherGeoBytes = 8;
 constexpr std::size_t kWeatherDayLabelBytes = 16;
 constexpr std::size_t kWeatherHourLabelBytes = 6;
 // UTF-8 place names shown at the top of the round display's weather page.
@@ -621,6 +625,12 @@ struct WeatherSnapshot {
   std::uint8_t rain_ring_count = 0;
   std::array<std::uint8_t, kWeatherRainRingCapacity>
       rain_ring_probability{};
+  // Optional trailing phone location (WGS84, degrees * 1e6). Only emitted
+  // after the rain ring when a valid fix is available and the peer supports
+  // CapabilityWeatherGeo.
+  bool has_geo = false;
+  std::int32_t latitude_e6 = 0;
+  std::int32_t longitude_e6 = 0;
 
   bool operator==(const WeatherSnapshot& rhs) const noexcept;
 };
