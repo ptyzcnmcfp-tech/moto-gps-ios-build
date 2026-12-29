@@ -3,15 +3,16 @@ import MotoNavigationCore
 
 /// Caiyun (ColorfulClouds) weather API v2.6 as the primary source.
 ///
-/// The free token returns real hourly forecasts starting at the current hour
+/// The token returns real hourly forecasts starting at the current hour
 /// (24 points), 3-day daily forecasts and live observations, which matches the
 /// round display's four hour columns and two day rows without resampling.
 ///
-/// Note: the free plan does not include precipitation probability, so rain
-/// chance is derived from measured/forecast precipitation amount and sky
-/// condition. The personal token is embedded for this sideload-only build; it
-/// can be rotated in the Caiyun console and should move behind the gateway if
-/// the App is ever distributed more widely.
+/// Hourly rain chance uses the official `probability` field (percent, 0-100)
+/// attached to each precipitation point. Responses without that field fall
+/// back to a qualitative estimate from precipitation amount and sky condition.
+/// The personal token is embedded for this sideload-only build; it can be
+/// rotated in the Caiyun console and should move behind the gateway if the App
+/// is ever distributed more widely.
 struct CaiyunWeatherService: WeatherForecastFetching {
     private let session: URLSession
     private let token: String
@@ -77,22 +78,26 @@ struct CaiyunWeatherService: WeatherForecastFetching {
 
         let hours: [WeatherHourForecast] = temperatures.enumerated().map { index, point in
             let sky = index < skySeries.count ? skySeries[index].value : nil
-            let precipitationMM = index < precipitationSeries.count
-                ? precipitationSeries[index].value : nil
+            let precipitationPoint = index < precipitationSeries.count
+                ? precipitationSeries[index] : nil
             return WeatherHourForecast(
                 id: index,
                 timeString: point.datetime ?? "",
                 hourLabel: hourLabel(from: point.datetime),
                 temperature: point.value ?? currentTemperature,
                 precipitationProbability: probability(
-                    skycon: sky, precipitationMM: precipitationMM),
+                    officialPercent: precipitationPoint?.probability,
+                    skycon: sky,
+                    precipitationMM: precipitationPoint?.value),
                 weatherCode: wmoCode(skycon: sky))
         }
 
         let currentSky = realtime.skycon ?? skySeries.first?.value
-        let currentPrecipitationMM = precipitationSeries.first?.value
+        let currentPrecipitationPoint = precipitationSeries.first
         let currentProbability = probability(
-            skycon: currentSky, precipitationMM: currentPrecipitationMM)
+            officialPercent: currentPrecipitationPoint?.probability,
+            skycon: currentSky,
+            precipitationMM: currentPrecipitationPoint?.value)
 
         let daily = result.daily
         let dayTemperatures = daily?.temperature ?? []
@@ -106,8 +111,8 @@ struct CaiyunWeatherService: WeatherForecastFetching {
             let dateString = String(rawDate.prefix(10))
             guard let high = day.max, let low = day.min else { return nil }
             let sky = index < (daytimeSky?.count ?? 0) ? daytimeSky?[index].value : nil
-            let precipitationMM = index < dayPrecipitation.count
-                ? dayPrecipitation[index].value : nil
+            let precipitationPoint = index < dayPrecipitation.count
+                ? dayPrecipitation[index] : nil
             return WeatherDayForecast(
                 id: dateString,
                 dateString: dateString,
@@ -115,7 +120,9 @@ struct CaiyunWeatherService: WeatherForecastFetching {
                 highTemperature: high,
                 lowTemperature: low,
                 precipitationProbability: probability(
-                    skycon: sky, precipitationMM: precipitationMM),
+                    officialPercent: precipitationPoint?.probability,
+                    skycon: sky,
+                    precipitationMM: precipitationPoint?.value),
                 weatherCode: wmoCode(skycon: sky))
         }
 
@@ -176,9 +183,17 @@ struct CaiyunWeatherService: WeatherForecastFetching {
             || skycon == "HAIL"
     }
 
-    /// The free plan has no probability field; turn rainfall amount and the
-    /// phenomenon code into a qualitative percentage for the panel.
-    private func probability(skycon: String?, precipitationMM: Double?) -> Int {
+    /// Rain chance for the panel. `officialPercent` is Caiyun's own 0-100
+    /// probability and is authoritative when present (including an explicit 0).
+    /// Only older payloads without that field use the amount/sky estimate.
+    private func probability(
+        officialPercent: Double?,
+        skycon: String?,
+        precipitationMM: Double?
+    ) -> Int {
+        if let officialPercent {
+            return Int(min(100, max(0, officialPercent.rounded())))
+        }
         if let mm = precipitationMM, mm > 0 {
             return min(90, 55 + Int((mm * 25).rounded()))
         }
@@ -229,6 +244,9 @@ struct CaiyunWeatherService: WeatherForecastFetching {
         let datetime: String?
         let date: String?
         let value: Double?
+        // Caiyun precipitation probability in percent (0-100). Optional because
+        // older API tiers/payloads may omit it; callers then estimate.
+        let probability: Double?
     }
 
     private struct CYPointString: Decodable {
