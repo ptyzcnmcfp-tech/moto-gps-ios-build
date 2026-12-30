@@ -654,7 +654,7 @@ struct ContentView: View {
                         Button("前往设置开启定位", action: openSystemSettings)
                     }
                 }
-                Section("罗盘校准") {
+                Section {
                     HStack {
                         Text("当前航向")
                         Spacer()
@@ -695,6 +695,8 @@ struct ContentView: View {
                         }
                         .disabled(model.displaySettings.compassOffsetDeg == 0)
                     }
+                } header: {
+                    Text("罗盘校准")
                 } footer: {
                     if model.deviceReady {
                         Text("固定支架顶部朝车头时偏移保持 0°；若支架偏转，可在车辆行驶到约 7 km/h 以上时点“按行驶方向校准”。静止或低速时使用 iPhone 罗盘，行驶时使用 GPS 航向。手持或口袋模式的方向会随姿态变化，建议固定支架安装。")
