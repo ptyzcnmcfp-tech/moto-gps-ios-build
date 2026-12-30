@@ -121,6 +121,9 @@ enum class MessageType : std::uint8_t {
   WeatherSnapshot = 0x16,
   TimeSync = 0x17,
   IncomingCall = 0x18,
+  // Lightweight phone heading/ground-speed stream. 0x18 is already used by
+  // IncomingCall; compass telemetry therefore uses the next free type.
+  CompassTelemetry = 0x19,
   DeviceCommand = 0x20,
 };
 
@@ -286,6 +289,8 @@ enum Capability : std::uint32_t {
   CapabilityWeatherRainRing = 1U << 12U,
   // Weather snapshot trailer with the phone GPS coordinates (lat/lon E6).
   CapabilityWeatherGeo = 1U << 13U,
+  // Periodic phone compass/GPS heading telemetry while BLE is connected.
+  CapabilityCompassTelemetry = 1U << 14U,
 };
 
 struct ConnectionStatus {
@@ -649,6 +654,54 @@ struct TimeSync {
   bool operator==(const TimeSync& rhs) const noexcept;
 };
 
+enum class CompassHeadingSource : std::uint8_t {
+  Invalid = 0,
+  // GPS course over ground, appropriate while moving above the low-speed gate.
+  GpsCourse = 1,
+  // iOS Core Location true heading, appropriate when stationary or slow.
+  PhoneTrueHeading = 2,
+  // Reserved for a phone/device sensor fusion result.
+  SensorFusion = 3,
+};
+
+enum CompassTelemetryFlag : std::uint8_t {
+  CompassTelemetryCalibrated = 1U << 0U,
+  CompassTelemetryMoving = 1U << 1U,
+};
+
+enum class CompassMountMode : std::uint8_t {
+  // Phone fixed to the handlebar, with its top aligned to the motorcycle front.
+  HandlebarFixed = 0,
+  // Rider-held phone; orientation can change during the ride.
+  Handheld = 1,
+  // Phone in a pocket or bag; absolute vehicle alignment is less reliable.
+  Pocket = 2,
+};
+
+// Fixed-size 10-byte payload after the common payload revision byte. The phone
+// sends this independently of NavigationSnapshot so an idle/compass page never
+// synthesizes navigation start/end state on the display.
+constexpr std::size_t kCompassTelemetryBytes = 10;
+constexpr std::uint16_t kCompassHeadingInvalid = 0xFFFFU;
+constexpr std::uint16_t kCompassAccuracyUnknown = 0xFFFFU;
+constexpr std::uint16_t kCompassSpeedUnknown = 0xFFFFU;
+
+struct CompassTelemetry {
+  // Corrected absolute heading in centi-degrees [0, 35999], or 0xFFFF.
+  std::uint16_t heading_cdeg = kCompassHeadingInvalid;
+  // iOS heading accuracy in centi-degrees; 0xFFFF when unavailable.
+  std::uint16_t accuracy_cdeg = kCompassAccuracyUnknown;
+  // GPS ground speed in cm/s; 0xFFFF when unavailable.
+  std::uint16_t speed_cmps = kCompassSpeedUnknown;
+  CompassHeadingSource source = CompassHeadingSource::Invalid;
+  // Bits from CompassTelemetryFlag. Mount mode occupies its own byte below.
+  std::uint8_t flags = 0;
+  CompassMountMode mount_mode = CompassMountMode::HandlebarFixed;
+  std::uint8_t reserved = 0;
+
+  bool operator==(const CompassTelemetry& rhs) const noexcept;
+};
+
 enum class DeviceCommandKind : std::uint8_t {
   PageSelected = 0,
   Tap = 1,
@@ -688,6 +741,7 @@ using Message = std::variant<ConnectionStatus,
                              WeatherSnapshot,
                              TimeSync,
                              IncomingCall,
+                             CompassTelemetry,
                              DeviceCommand>;
 
 using MessageResult = Result<Message>;

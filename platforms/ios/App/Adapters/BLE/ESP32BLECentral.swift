@@ -218,7 +218,12 @@ final class ESP32BLECentral: NSObject {
     private static let incomingCallCapability: UInt32 = 1 << 11
     private static let weatherRainRingCapability: UInt32 = 1 << 12
     private static let weatherGeoCapability: UInt32 = 1 << 13
+    private static let compassTelemetryCapability: UInt32 = 1 << 14
     private static let timeSyncIntervalMs: UInt64 = 30_000
+    /// Phone heading is a small independent frame. Five Hz gives the firmware
+    /// a stationary CLHeading anchor without turning the compass page into a
+    /// high-throughput map transfer.
+    private static let compassTelemetryIntervalMs: UInt64 = 200
 
     private struct RouteGeometrySignature: Equatable {
         let routeID: String
@@ -258,6 +263,8 @@ final class ESP32BLECentral: NSObject {
     private var pendingMediaState: PhoneMediaState?
     private var pendingDisplaySettings: PendingDisplaySettings?
     private var pendingWeatherSnapshot: MotoBLEWeatherSnapshotInput?
+    private var pendingCompassTelemetry: MotoBLECompassTelemetryInput?
+    private var lastCompassTelemetryTransmitAtMs: UInt64 = 0
     /// A call that rang while the link was down is replayed as "missed" as
     /// soon as the protocol is ready again.
     private var pendingMissedCall: MotoBLEIncomingCallInput?
@@ -289,6 +296,7 @@ final class ESP32BLECentral: NSObject {
     private var gattSetupTimeoutTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
+    private var compassTelemetryTask: Task<Void, Never>?
     private var heartbeatClock = BLESessionHeartbeatClock()
     private var navigationTransmitTask: Task<Void, Never>?
     private var writePumpTask: Task<Void, Never>?
@@ -501,6 +509,53 @@ final class ESP32BLECentral: NSObject {
         flushPendingWeatherSnapshot()
     }
 
+    /// Stores the newest phone heading for the connection-lifetime compass
+    /// telemetry pump. The frame is intentionally independent of navigation
+    /// snapshots: an idle compass page must not imply navigation start/end.
+    func updateCompassTelemetry(
+        headingDeg: Double?,
+        accuracyDeg: Double?,
+        speedMps: Double?,
+        source: UInt8,
+        calibrated: Bool,
+        moving: Bool,
+        mountMode: UInt8
+    ) {
+        let input = MotoBLECompassTelemetryInput()
+        if let headingDeg, headingDeg.isFinite {
+            let normalized = headingDeg.truncatingRemainder(dividingBy: 360)
+            let positive = normalized < 0 ? normalized + 360 : normalized
+            input.headingCentiDegrees = UInt16(min(35_999, Int((positive * 100).rounded())))
+        } else {
+            input.headingCentiDegrees = UInt16.max
+        }
+
+        if let accuracyDeg, accuracyDeg.isFinite, accuracyDeg >= 0 {
+            input.accuracyCentiDegrees = UInt16(min(36_000, Int((accuracyDeg * 100).rounded())))
+        } else {
+            input.accuracyCentiDegrees = UInt16.max
+        }
+
+        if let speedMps, speedMps.isFinite, speedMps >= 0 {
+            input.speedCentimetersPerSecond = UInt16(min(60_000, Int((speedMps * 100).rounded())))
+        } else {
+            input.speedCentimetersPerSecond = UInt16.max
+        }
+
+        input.source = source
+        var flags: UInt8 = 0
+        if calibrated { flags |= 1 << 0 }
+        if moving { flags |= 1 << 1 }
+        input.flags = flags
+        input.mountMode = min(2, mountMode)
+        pendingCompassTelemetry = input
+        let now = Self.monotonicMs()
+        if lastCompassTelemetryTransmitAtMs == 0 ||
+            now &- lastCompassTelemetryTransmitAtMs >= Self.compassTelemetryIntervalMs {
+            flushPendingCompassTelemetry()
+        }
+    }
+
     /// Phone call interruption. `state` is 0 ringing, 1 ended, 2 missed.
     /// Ringing is best effort; a call that could not be delivered while the
     /// link was down is retained and replayed as a missed-call card.
@@ -559,6 +614,38 @@ final class ESP32BLECentral: NSObject {
         } catch {
             recoverFromTransportError(error.localizedDescription)
             return false
+        }
+    }
+
+    private func startCompassTelemetryPump() {
+        compassTelemetryTask?.cancel()
+        guard peerCapabilities & Self.compassTelemetryCapability != 0 else { return }
+        compassTelemetryTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(Self.compassTelemetryIntervalMs))
+                guard !Task.isCancelled, let self else { return }
+                guard self.protocolReady, self.peripheral != nil else { return }
+                self.flushPendingCompassTelemetry()
+            }
+        }
+    }
+
+    private func flushPendingCompassTelemetry() {
+        let now = Self.monotonicMs()
+        guard lastCompassTelemetryTransmitAtMs == 0 ||
+                now &- lastCompassTelemetryTransmitAtMs >= Self.compassTelemetryIntervalMs
+        else { return }
+        guard protocolReady,
+              peerCapabilities & Self.compassTelemetryCapability != 0,
+              let codec,
+              let telemetry = pendingCompassTelemetry
+        else { return }
+
+        do {
+            try send(codec.encodeCompassTelemetry(telemetry))
+            lastCompassTelemetryTransmitAtMs = now
+        } catch {
+            recoverFromTransportError(error.localizedDescription)
         }
     }
 
@@ -861,6 +948,7 @@ final class ESP32BLECentral: NSObject {
                 snapshot.negotiatedProtocol = "V1"
                 lastValidDeviceFrameAtMs = Self.monotonicMs()
                 startHeartbeat()
+                startCompassTelemetryPump()
                 lastTimeSyncAtMs = 0
                 if sendTimeSync() {
                     lastTimeSyncAtMs = Self.monotonicMs()
@@ -979,6 +1067,9 @@ final class ESP32BLECentral: NSObject {
         handshakeTask = nil
         heartbeatTask?.cancel()
         heartbeatTask = nil
+        compassTelemetryTask?.cancel()
+        compassTelemetryTask = nil
+        lastCompassTelemetryTransmitAtMs = 0
         heartbeatClock.reset()
         navigationTransmitTask?.cancel()
         navigationTransmitTask = nil

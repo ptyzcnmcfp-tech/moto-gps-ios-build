@@ -581,6 +581,40 @@ Error validate(const IncomingCall& value) {
   return Error::None;
 }
 
+Error validate(const CompassTelemetry& value) {
+  const bool heading_invalid = value.heading_cdeg == kCompassHeadingInvalid;
+  if (!heading_invalid && value.heading_cdeg >= 36'000U) {
+    return Error::OutOfRange;
+  }
+  if (value.accuracy_cdeg != kCompassAccuracyUnknown &&
+      value.accuracy_cdeg > 36'000U) {
+    return Error::OutOfRange;
+  }
+  if (value.speed_cmps != kCompassSpeedUnknown &&
+      value.speed_cmps > 60'000U) {
+    return Error::OutOfRange;
+  }
+  switch (value.source) {
+    case CompassHeadingSource::Invalid:
+    case CompassHeadingSource::GpsCourse:
+    case CompassHeadingSource::PhoneTrueHeading:
+    case CompassHeadingSource::SensorFusion:
+      break;
+    default:
+      return Error::InvalidEnum;
+  }
+  if (value.mount_mode != CompassMountMode::HandlebarFixed &&
+      value.mount_mode != CompassMountMode::Handheld &&
+      value.mount_mode != CompassMountMode::Pocket) {
+    return Error::InvalidEnum;
+  }
+  if ((value.flags & ~(CompassTelemetryCalibrated |
+                       CompassTelemetryMoving)) != 0U) {
+    return Error::ReservedFlags;
+  }
+  return Error::None;
+}
+
 Error validate(const DeviceCommand& value) {
   if (!valid_command_kind(value.kind) || !valid_display_page(value.page)) {
     return Error::InvalidEnum;
@@ -777,6 +811,14 @@ BytesResult encode_payload(const T& value) {
     writer.u8(static_cast<std::uint8_t>(value.state));
     writer.u8(value.call_id);
     writer.string_u8(value.caller_name);
+  } else if constexpr (std::is_same_v<T, CompassTelemetry>) {
+    writer.u16(value.heading_cdeg);
+    writer.u16(value.accuracy_cdeg);
+    writer.u16(value.speed_cmps);
+    writer.u8(static_cast<std::uint8_t>(value.source));
+    writer.u8(value.flags);
+    writer.u8(static_cast<std::uint8_t>(value.mount_mode));
+    writer.u8(value.reserved);
   } else if constexpr (std::is_same_v<T, DeviceCommand>) {
     writer.u8(static_cast<std::uint8_t>(value.kind));
     writer.u16(value.command_id);
@@ -1157,6 +1199,22 @@ MessageResult decode_incoming_call(ByteView payload) {
     value.state = static_cast<CallState>(reader.u8());
     value.call_id = reader.u8();
     value.caller_name = reader.string_u8(kMaxCallerNameBytes);
+    reader.require_end();
+  }
+  return decoded_result(std::move(value), reader);
+}
+
+MessageResult decode_compass_telemetry(ByteView payload) {
+  Reader reader(payload);
+  CompassTelemetry value;
+  if (begin_payload(reader)) {
+    value.heading_cdeg = reader.u16();
+    value.accuracy_cdeg = reader.u16();
+    value.speed_cmps = reader.u16();
+    value.source = static_cast<CompassHeadingSource>(reader.u8());
+    value.flags = reader.u8();
+    value.mount_mode = static_cast<CompassMountMode>(reader.u8());
+    value.reserved = reader.u8();
     reader.require_end();
   }
   return decoded_result(std::move(value), reader);
@@ -1761,6 +1819,13 @@ bool IncomingCall::operator==(const IncomingCall& rhs) const noexcept {
          std::tie(rhs.state, rhs.call_id, rhs.caller_name);
 }
 
+bool CompassTelemetry::operator==(const CompassTelemetry& rhs) const noexcept {
+  return std::tie(heading_cdeg, accuracy_cdeg, speed_cmps, source, flags,
+                  mount_mode, reserved) ==
+         std::tie(rhs.heading_cdeg, rhs.accuracy_cdeg, rhs.speed_cmps,
+                  rhs.source, rhs.flags, rhs.mount_mode, rhs.reserved);
+}
+
 bool DeviceCommand::operator==(const DeviceCommand& rhs) const noexcept {
   return std::tie(kind, command_id, page, x, y, event_time_ms) ==
          std::tie(rhs.kind, rhs.command_id, rhs.page, rhs.x, rhs.y,
@@ -1795,6 +1860,8 @@ MessageType message_type(const Message& message) noexcept {
           return MessageType::TimeSync;
         } else if constexpr (std::is_same_v<T, IncomingCall>) {
           return MessageType::IncomingCall;
+        } else if constexpr (std::is_same_v<T, CompassTelemetry>) {
+          return MessageType::CompassTelemetry;
         } else {
           return MessageType::DeviceCommand;
         }
@@ -1829,6 +1896,8 @@ MessageResult decode_message(MessageType type, ByteView payload) {
       return decode_time_sync(payload);
     case MessageType::IncomingCall:
       return decode_incoming_call(payload);
+    case MessageType::CompassTelemetry:
+      return decode_compass_telemetry(payload);
     case MessageType::DeviceCommand:
       return decode_device_command(payload);
   }

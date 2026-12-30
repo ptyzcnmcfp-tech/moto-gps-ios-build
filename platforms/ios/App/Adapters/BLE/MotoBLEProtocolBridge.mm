@@ -277,6 +277,20 @@ moto::ble::TimeSync TimeSyncFromInput(MotoBLETimeSyncInput *input) {
   return timeSync;
 }
 
+moto::ble::CompassTelemetry CompassTelemetryFromInput(
+    MotoBLECompassTelemetryInput *input) {
+  moto::ble::CompassTelemetry telemetry;
+  telemetry.heading_cdeg = input.headingCentiDegrees;
+  telemetry.accuracy_cdeg = input.accuracyCentiDegrees;
+  telemetry.speed_cmps = input.speedCentimetersPerSecond;
+  telemetry.source =
+      static_cast<moto::ble::CompassHeadingSource>(input.source);
+  telemetry.flags = input.flags;
+  telemetry.mount_mode =
+      static_cast<moto::ble::CompassMountMode>(input.mountMode);
+  return telemetry;
+}
+
 moto::ble::IncomingCall IncomingCallFromInput(MotoBLEIncomingCallInput *input) {
   moto::ble::IncomingCall call;
   call.state = static_cast<moto::ble::CallState>(input.state);
@@ -355,7 +369,8 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
                         moto::ble::CapabilityTouchCommands |
                         moto::ble::CapabilityMusicCommands |
                         moto::ble::CapabilityCommandAck |
-                        moto::ble::CapabilityMapScene;
+                        moto::ble::CapabilityMapScene |
+                        moto::ble::CapabilityCompassTelemetry;
   status.session_id = session_id;
   status.max_frame_size =
       static_cast<std::uint16_t>(storage->maximum_frame_size);
@@ -488,6 +503,21 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
   self = [super init];
   if (self) {
     _source = 0;
+  }
+  return self;
+}
+@end
+
+@implementation MotoBLECompassTelemetryInput
+- (instancetype)init {
+  self = [super init];
+  if (self) {
+    _headingCentiDegrees = UINT16_MAX;
+    _accuracyCentiDegrees = UINT16_MAX;
+    _speedCentimetersPerSecond = UINT16_MAX;
+    _source = 0;
+    _flags = 0;
+    _mountMode = 0;
   }
   return self;
 }
@@ -716,6 +746,15 @@ moto::ble::ConnectionStatus PhoneConnectionStatus(
   auto *storage = static_cast<CodecStorage *>(_storage);
   return EncodeMessage(storage,
                        moto::ble::Message{TimeSyncFromInput(timeSync)},
+                       0, error);
+}
+
+- (NSArray<NSData *> *)encodeCompassTelemetry:
+    (MotoBLECompassTelemetryInput *)telemetry
+                                        error:(NSError **)error {
+  auto *storage = static_cast<CodecStorage *>(_storage);
+  return EncodeMessage(storage,
+                       moto::ble::Message{CompassTelemetryFromInput(telemetry)},
                        0, error);
 }
 

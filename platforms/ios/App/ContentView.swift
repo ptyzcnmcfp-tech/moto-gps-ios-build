@@ -654,6 +654,54 @@ struct ContentView: View {
                         Button("前往设置开启定位", action: openSystemSettings)
                     }
                 }
+                Section("罗盘校准") {
+                    HStack {
+                        Text("当前航向")
+                        Spacer()
+                        Text(compassHeadingText)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Picker("安装方式", selection: $model.displaySettings.compassMountMode) {
+                        Text("固定支架").tag(0)
+                        Text("手持").tag(1)
+                        Text("口袋/包").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("安装偏移")
+                            Spacer()
+                            Text("\(Int(model.displaySettings.compassOffsetDeg.rounded()))°")
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                        Slider(
+                            value: $model.displaySettings.compassOffsetDeg,
+                            in: -180...180,
+                            step: 1
+                        )
+                    }
+                    HStack {
+                        Button("按行驶方向校准") {
+                            model.calibrateCompassOffsetToMotion()
+                        }
+                        .disabled(!model.canCalibrateCompassFromMotion)
+                        Spacer()
+                        Button("归零") {
+                            var settings = model.displaySettings
+                            settings.compassOffsetDeg = 0
+                            model.updateDisplaySettings(settings)
+                        }
+                        .disabled(model.displaySettings.compassOffsetDeg == 0)
+                    }
+                } footer: {
+                    if model.deviceReady {
+                        Text("固定支架顶部朝车头时偏移保持 0°；若支架偏转，可在车辆行驶到约 7 km/h 以上时点“按行驶方向校准”。静止或低速时使用 iPhone 罗盘，行驶时使用 GPS 航向。手持或口袋模式的方向会随姿态变化，建议固定支架安装。")
+                    } else {
+                        Text("连接圆屏后，iPhone 会在蓝牙连接期间持续发送轻量罗盘航向；断开后自动停止。校准偏移保存在本机。")
+                    }
+                }
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -740,6 +788,15 @@ struct ContentView: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+
+    private var compassHeadingText: String {
+        guard let heading = model.compassDisplayHeadingDeg, heading.isFinite else {
+            return "--°"
+        }
+        let directions = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
+        let index = Int((heading + 22.5) / 45) % directions.count
+        return "\(Int(heading.rounded()))° \(directions[index])"
     }
 
     private func statusRow(_ title: String, symbol: String, value: String, color: Color) -> some View {

@@ -126,6 +126,16 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) uint8_t source;
 @end
 
+@interface MotoBLECompassTelemetryInput : NSObject
+/// Corrected absolute heading in centi-degrees; UINT16_MAX means invalid.
+@property(nonatomic) uint16_t headingCentiDegrees;
+@property(nonatomic) uint16_t accuracyCentiDegrees;
+@property(nonatomic) uint16_t speedCentimetersPerSecond;
+@property(nonatomic) uint8_t source;
+@property(nonatomic) uint8_t flags;
+@property(nonatomic) uint8_t mountMode;
+@end
+
 @interface MotoBLEIncomingCallInput : NSObject
 @property(nonatomic) uint8_t state;      // 0 ringing, 1 ended, 2 missed
 @property(nonatomic) uint8_t callID;
@@ -230,6 +240,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (nullable NSArray<NSData *> *)encodeTimeSync:(MotoBLETimeSyncInput *)timeSync
                                           error:(NSError **)error;
+
+- (nullable NSArray<NSData *> *)encodeCompassTelemetry:
+    (MotoBLECompassTelemetryInput *)telemetry
+                                                 error:(NSError **)error;
 
 - (nullable NSArray<NSData *> *)encodeIncomingCall:(MotoBLEIncomingCallInput *)call
                                               error:(NSError **)error;

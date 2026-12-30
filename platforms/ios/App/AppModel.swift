@@ -19,6 +19,29 @@ struct DisplaySettingsState: Equatable, Codable {
     var headingSensitivity: Int = 5
     var volumePercent: Double = 50
     var soundEnabled: Bool = true
+    /// Phone-side compass installation correction in degrees [-180, 180].
+    var compassOffsetDeg: Double = 0
+    /// 0 = fixed handlebar mount, 1 = handheld, 2 = pocket/bag.
+    var compassMountMode: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case brightnessPercent, arrowSize, arrowColor, headingSensitivity
+        case volumePercent, soundEnabled, compassOffsetDeg, compassMountMode
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        brightnessPercent = try container.decodeIfPresent(Double.self, forKey: .brightnessPercent) ?? 80
+        arrowSize = try container.decodeIfPresent(Int.self, forKey: .arrowSize) ?? 1
+        arrowColor = try container.decodeIfPresent(Int.self, forKey: .arrowColor) ?? 0
+        headingSensitivity = try container.decodeIfPresent(Int.self, forKey: .headingSensitivity) ?? 5
+        volumePercent = try container.decodeIfPresent(Double.self, forKey: .volumePercent) ?? 50
+        soundEnabled = try container.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        compassOffsetDeg = try container.decodeIfPresent(Double.self, forKey: .compassOffsetDeg) ?? 0
+        compassMountMode = try container.decodeIfPresent(Int.self, forKey: .compassMountMode) ?? 0
+    }
 }
 
 @MainActor
@@ -28,6 +51,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var navigationFailure: String?
     @Published private(set) var isNavigationActive = false
     @Published private(set) var isDemoActive = false
+    @Published private(set) var compassSample: PhoneCompassHeadingSource.Sample?
+    @Published private(set) var compassDisplayHeadingDeg: Double?
 
     @Published var destinationQuery = ""
     @Published private(set) var placeResults: [PlaceSearchResult] = []
@@ -44,6 +69,7 @@ final class AppModel: ObservableObject {
 
     private let bluetooth = ESP32BLECentral()
     private let liveLocation = CoreLocationNavigationSource()
+    private let compassHeading = PhoneCompassHeadingSource()
     private let searchLocation = SearchLocationBiasSource()
     /// Keeps the App alive once the screen locks during a ride.
     private let backgroundKeepAlive = BackgroundKeepAlive()
@@ -117,6 +143,10 @@ final class AppModel: ObservableObject {
         }
         incomingCalls.start()
 
+        compassHeading.onSample = { [weak self] sample in
+            self?.handleCompassSample(sample)
+        }
+
         bluetooth.onSnapshotChange = { [weak self] snapshot in
             self?.device = snapshot
             let isConnected: Bool
@@ -125,10 +155,14 @@ final class AppModel: ObservableObject {
             } else {
                 isConnected = false
             }
-            if isConnected && !(self?.wasDeviceConnected ?? false) {
-                self?.handleDeviceConnected()
+            guard let self else { return }
+            if isConnected && !self.wasDeviceConnected {
+                self.compassHeading.start()
+                self.handleDeviceConnected()
+            } else if !isConnected && self.wasDeviceConnected {
+                self.compassHeading.stop()
             }
-            self?.wasDeviceConnected = isConnected
+            self.wasDeviceConnected = isConnected
         }
         bluetooth.onDeviceCommand = { [weak self] command in
             guard let self else { return .failed }
@@ -333,9 +367,14 @@ final class AppModel: ObservableObject {
         clamped.arrowColor = min(max(settings.arrowColor, 0), 4)
         clamped.headingSensitivity = min(max(settings.headingSensitivity, 1), 10)
         clamped.volumePercent = min(max(settings.volumePercent, 0), 100)
+        clamped.compassOffsetDeg = min(max(settings.compassOffsetDeg, -180), 180)
+        clamped.compassMountMode = min(max(settings.compassMountMode, 0), 2)
         displaySettings = clamped
         if let data = try? JSONEncoder().encode(clamped) {
             UserDefaults.standard.set(data, forKey: Self.displaySettingsKey)
+        }
+        if let compassSample {
+            handleCompassSample(compassSample)
         }
         bluetooth.sendDisplaySettings(
             brightnessPercent: UInt8(clamped.brightnessPercent.rounded()),
@@ -344,6 +383,82 @@ final class AppModel: ObservableObject {
             headingSensitivity: UInt8(clamped.headingSensitivity),
             volumePercent: UInt8(clamped.volumePercent.rounded()),
             soundEnabled: clamped.soundEnabled)
+    }
+
+    var canCalibrateCompassFromMotion: Bool {
+        guard let sample = compassSample,
+              let speed = sample.speedMps,
+              let course = sample.courseDeg,
+              let rawHeading = sample.trueHeadingDeg
+        else { return false }
+        return speed >= 2.0 && course >= 0 && rawHeading >= 0
+    }
+
+    func calibrateCompassOffsetToMotion() {
+        guard canCalibrateCompassFromMotion,
+              let sample = compassSample,
+              let course = sample.courseDeg,
+              let rawHeading = sample.trueHeadingDeg
+        else { return }
+
+        var offset = course - rawHeading
+        offset = offset.truncatingRemainder(dividingBy: 360)
+        if offset > 180 { offset -= 360 }
+        if offset < -180 { offset += 360 }
+
+        var settings = displaySettings
+        settings.compassOffsetDeg = offset
+        updateDisplaySettings(settings)
+    }
+
+    private func handleCompassSample(_ sample: PhoneCompassHeadingSource.Sample) {
+        compassSample = sample
+
+        let speed = sample.speedMps
+        let moving = (speed ?? 0) >= 0.6
+        // Above roughly walking/city crawl speed, GPS course is stable enough.
+        // At rest or low speed, CLHeading is the absolute anchor the firmware
+        // cannot derive from GPS course.
+        let useGpsCourse = (speed ?? 0) >= 2.0 && sample.courseDeg != nil
+
+        let heading: Double?
+        let source: UInt8
+        if useGpsCourse, let course = sample.courseDeg {
+            // GPS course is already the vehicle's absolute motion direction and
+            // must not receive the phone-installation yaw offset.
+            heading = Self.normalizeHeading(course)
+            source = 1
+        } else if let rawHeading = sample.trueHeadingDeg, rawHeading >= 0 {
+            heading = Self.normalizeHeading(
+                rawHeading + displaySettings.compassOffsetDeg)
+            source = 2
+        } else if let course = sample.courseDeg, course >= 0 {
+            heading = Self.normalizeHeading(course)
+            source = 1
+        } else {
+            heading = nil
+            source = 0
+        }
+
+        compassDisplayHeadingDeg = heading
+        let hasManualOffset = abs(displaySettings.compassOffsetDeg) > 0.05
+        let calibrated = heading != nil &&
+            (displaySettings.compassMountMode == 0 || hasManualOffset)
+
+        bluetooth.updateCompassTelemetry(
+            headingDeg: heading,
+            accuracyDeg: sample.headingAccuracyDeg,
+            speedMps: speed,
+            source: source,
+            calibrated: calibrated,
+            moving: moving,
+            mountMode: UInt8(displaySettings.compassMountMode)
+        )
+    }
+
+    private static func normalizeHeading(_ degrees: Double) -> Double {
+        let normalized = degrees.truncatingRemainder(dividingBy: 360)
+        return normalized < 0 ? normalized + 360 : normalized
     }
 
     private func handleDeviceConnected() {
