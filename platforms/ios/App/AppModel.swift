@@ -499,7 +499,7 @@ final class AppModel: ObservableObject {
     private func calibrationTokenForCurrentSample(
         heading: Double?,
         source: UInt8,
-        accuracyDeg: Double,
+        accuracyDeg: Double?,
         at date: Date
     ) -> UInt8 {
         if date >= (compassCalibrationClearAt ?? .distantPast) {
@@ -512,6 +512,7 @@ final class AppModel: ObservableObject {
         if connectCompassAutoAlignPending,
            heading != nil,
            source == 2,
+           let accuracyDeg,
            accuracyDeg >= 0,
            accuracyDeg <= 45,
            date >= connectCompassAutoAlignEarliest {
