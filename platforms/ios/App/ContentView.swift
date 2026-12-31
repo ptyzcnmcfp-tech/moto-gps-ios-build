@@ -16,6 +16,7 @@ struct ContentView: View {
     @State private var showsMapDownloads = false
     @State private var showsDataUse = false
     @State private var showsGatewaySettings = false
+    @State private var showsCompassAlignmentGuide = false
 
     var body: some View {
         NavigationStack(path: navigationPath) {
@@ -683,12 +684,20 @@ struct ContentView: View {
                         )
                     }
                     Button {
-                        _ = model.calibrateCompassHeadingNow()
+                        showsCompassAlignmentGuide = true
                     } label: {
-                        Label("立即校准圆屏朝向", systemImage: "location.north.line.fill")
+                        Label("对齐后校准圆屏", systemImage: "location.north.line.fill")
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.compassDisplayHeadingDeg == nil)
+                    .alert("对齐手机与圆屏基线", isPresented: $showsCompassAlignmentGuide) {
+                        Button("取消", role: .cancel) {}
+                        Button("已对齐，校准") {
+                            _ = model.calibrateCompassHeadingNow()
+                        }
+                    } message: {
+                        Text(compassAlignmentGuideMessage)
+                    }
                     HStack {
                         Button("按行驶方向校准偏移") {
                             model.calibrateCompassOffsetToMotion()
@@ -706,7 +715,7 @@ struct ContentView: View {
                     Text("罗盘校准")
                 } footer: {
                     if model.deviceReady {
-                        Text("步行查方向或静止使用时，把手机顶部朝向与圆屏/车头方向一致，再点“立即校准圆屏朝向”。圆屏进入罗盘页和蓝牙重连后也会自动校准一次；校准后由圆屏陀螺仪保持转向，不会因为手机被拿起或转动而持续拖盘。固定支架偏移可在骑行到约 7 km/h 以上时用“按行驶方向校准偏移”。")
+                        Text("步行查方向或静止使用时，先让竖屏手机顶部与圆屏顶部金色三角基线指向同一方向（或平行贴齐），再点“对齐后校准圆屏”。圆屏进入罗盘页和蓝牙重连后也会自动校准一次；校准后由圆屏陀螺仪保持转向，不会因为手机被拿起或转动而持续拖盘。固定支架偏移可在骑行到约 7 km/h 以上时用“按行驶方向校准偏移”。")
                     } else {
                         Text("连接圆屏后，iPhone 会在蓝牙连接期间持续发送轻量罗盘遥测；断开后自动停止。连接成功后会尝试自动校准一次，校准偏移保存在本机。")
                     }
@@ -806,6 +815,31 @@ struct ContentView: View {
         let directions = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
         let index = Int((heading + 22.5) / 45) % directions.count
         return "\(Int(heading.rounded()))° \(directions[index])"
+    }
+
+    private var compassAlignmentGuideMessage: String {
+        let accuracyText: String
+        if let accuracy = model.compassSample?.headingAccuracyDeg,
+           accuracy.isFinite, accuracy >= 0 {
+            accuracyText = "当前罗盘精度约 \(Int(accuracy.rounded()))°。"
+        } else {
+            accuracyText = "当前罗盘精度未知。"
+        }
+
+        let warning: String
+        if let accuracy = model.compassSample?.headingAccuracyDeg,
+           accuracy.isFinite, accuracy > 45 {
+            warning = "精度偏差较大，请远离钥匙、金属支架和车内电路后再校准。"
+        } else {
+            warning = "校准过程中保持手机和圆屏静止稳定。"
+        }
+
+        return """
+        1. 手机保持竖屏，顶部朝向圆屏顶部金色三角基线，或与基线平行。
+        2. 两者指向同一前向，远离钥匙、金属和电磁干扰。
+        3. 对齐稳定后点击“已对齐，校准”。
+        \(accuracyText)\(warning)
+        """
     }
 
     private func statusRow(_ title: String, symbol: String, value: String, color: Color) -> some View {
