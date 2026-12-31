@@ -134,6 +134,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) uint8_t source;
 @property(nonatomic) uint8_t flags;
 @property(nonatomic) uint8_t mountMode;
+/// Non-zero calibration request sequence; wire field is protocol reserved.
+@property(nonatomic) uint8_t calibrationToken;
 @end
 
 @interface MotoBLEIncomingCallInput : NSObject

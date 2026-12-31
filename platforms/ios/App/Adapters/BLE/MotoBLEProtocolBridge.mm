@@ -288,6 +288,7 @@ moto::ble::CompassTelemetry CompassTelemetryFromInput(
   telemetry.flags = input.flags;
   telemetry.mount_mode =
       static_cast<moto::ble::CompassMountMode>(input.mountMode);
+  telemetry.reserved = input.calibrationToken;
   return telemetry;
 }
 

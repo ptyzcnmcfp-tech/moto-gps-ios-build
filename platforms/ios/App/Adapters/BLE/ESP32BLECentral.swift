@@ -519,7 +519,8 @@ final class ESP32BLECentral: NSObject {
         source: UInt8,
         calibrated: Bool,
         moving: Bool,
-        mountMode: UInt8
+        mountMode: UInt8,
+        calibrationToken: UInt8 = 0
     ) {
         let input = MotoBLECompassTelemetryInput()
         if let headingDeg, headingDeg.isFinite {
@@ -548,6 +549,7 @@ final class ESP32BLECentral: NSObject {
         if moving { flags |= 1 << 1 }
         input.flags = flags
         input.mountMode = min(2, mountMode)
+        input.calibrationToken = calibrationToken
         pendingCompassTelemetry = input
         let now = Self.monotonicMs()
         if lastCompassTelemetryTransmitAtMs == 0 ||

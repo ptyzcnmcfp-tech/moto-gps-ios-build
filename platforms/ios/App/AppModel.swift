@@ -100,6 +100,10 @@ final class AppModel: ObservableObject {
     private var wasDeviceConnected = false
     private var arrivalStopTask: Task<Void, Never>?
     private var arrivalStopHandled = false
+    private var compassCalibrationToken: UInt8 = 0
+    private var compassCalibrationClearAt: Date?
+    private var connectCompassAutoAlignPending = false
+    private var connectCompassAutoAlignEarliest = Date.distantPast
     let surroundingMap: SurroundingMapStore
     @Published private(set) var mapGatewayBaseURL: URL
     @Published var displaySettings: DisplaySettingsState
@@ -161,6 +165,8 @@ final class AppModel: ObservableObject {
                 self.handleDeviceConnected()
             } else if !isConnected && self.wasDeviceConnected {
                 self.compassHeading.stop()
+                self.connectCompassAutoAlignPending = false
+                self.compassCalibrationClearAt = nil
             }
             self.wasDeviceConnected = isConnected
         }
@@ -361,6 +367,8 @@ final class AppModel: ObservableObject {
     }
 
     func updateDisplaySettings(_ settings: DisplaySettingsState) {
+        let previousCompassOffset = displaySettings.compassOffsetDeg
+        let previousCompassMountMode = displaySettings.compassMountMode
         var clamped = settings
         clamped.brightnessPercent = min(max(settings.brightnessPercent, 0), 100)
         clamped.arrowSize = min(max(settings.arrowSize, 0), 2)
@@ -372,6 +380,12 @@ final class AppModel: ObservableObject {
         displaySettings = clamped
         if let data = try? JSONEncoder().encode(clamped) {
             UserDefaults.standard.set(data, forKey: Self.displaySettingsKey)
+        }
+        if (clamped.compassOffsetDeg != previousCompassOffset ||
+            clamped.compassMountMode != previousCompassMountMode),
+           compassSample != nil {
+            // Slider/driving-calibration edits are explicit alignment actions.
+            armCompassCalibration(duration: 1)
         }
         if let compassSample {
             handleCompassSample(compassSample)
@@ -445,6 +459,12 @@ final class AppModel: ObservableObject {
         let calibrated = heading != nil &&
             (displaySettings.compassMountMode == 0 || hasManualOffset)
 
+        let calibrationToken = calibrationTokenForCurrentSample(
+            heading: heading,
+            source: source,
+            accuracyDeg: sample.headingAccuracyDeg,
+            at: Date())
+
         bluetooth.updateCompassTelemetry(
             headingDeg: heading,
             accuracyDeg: sample.headingAccuracyDeg,
@@ -452,8 +472,55 @@ final class AppModel: ObservableObject {
             source: source,
             calibrated: calibrated,
             moving: moving,
-            mountMode: UInt8(displaySettings.compassMountMode)
+            mountMode: UInt8(displaySettings.compassMountMode),
+            calibrationToken: calibrationToken
         )
+    }
+
+    @discardableResult
+    func calibrateCompassHeadingNow() -> Bool {
+        guard let sample = compassSample,
+              sample.trueHeadingDeg?.isFinite == true else {
+            return false
+        }
+        armCompassCalibration(duration: 3)
+        handleCompassSample(sample)
+        return true
+    }
+
+    private func armCompassCalibration(duration: TimeInterval) {
+        compassCalibrationToken &+= 1
+        if compassCalibrationToken == 0 {
+            compassCalibrationToken = 1
+        }
+        compassCalibrationClearAt = Date().addingTimeInterval(duration)
+    }
+
+    private func calibrationTokenForCurrentSample(
+        heading: Double?,
+        source: UInt8,
+        accuracyDeg: Double,
+        at date: Date
+    ) -> UInt8 {
+        if date >= (compassCalibrationClearAt ?? .distantPast) {
+            compassCalibrationClearAt = nil
+        }
+
+        // BLE reconnects can happen while CoreLocation is still emitting its
+        // initial calibration transition. Wait briefly and require a usable
+        // phone heading; entering the compass page later also re-aligns once.
+        if connectCompassAutoAlignPending,
+           heading != nil,
+           source == 2,
+           accuracyDeg >= 0,
+           accuracyDeg <= 45,
+           date >= connectCompassAutoAlignEarliest {
+            connectCompassAutoAlignPending = false
+            armCompassCalibration(duration: 3)
+        }
+
+        guard compassCalibrationClearAt != nil else { return 0 }
+        return compassCalibrationToken
     }
 
     private static func normalizeHeading(_ degrees: Double) -> Double {
@@ -462,6 +529,8 @@ final class AppModel: ObservableObject {
     }
 
     private func handleDeviceConnected() {
+        connectCompassAutoAlignPending = true
+        connectCompassAutoAlignEarliest = Date().addingTimeInterval(2)
         if let forecast = latestWeather {
             // Paint the retained snapshot at once so the page is never blank
             // while the fresh request is in flight.

@@ -697,6 +697,8 @@ struct CompassTelemetry {
   // Bits from CompassTelemetryFlag. Mount mode occupies its own byte below.
   std::uint8_t flags = 0;
   CompassMountMode mount_mode = CompassMountMode::HandlebarFixed;
+  // Wire-reserved byte reused as an explicit calibration sequence token.
+  // 0 is ordinary telemetry; a changed non-zero value requests one alignment.
   std::uint8_t reserved = 0;
 
   bool operator==(const CompassTelemetry& rhs) const noexcept;

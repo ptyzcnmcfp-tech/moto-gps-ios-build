@@ -682,26 +682,33 @@ struct ContentView: View {
                             step: 1
                         )
                     }
+                    Button {
+                        _ = model.calibrateCompassHeadingNow()
+                    } label: {
+                        Label("立即校准圆屏朝向", systemImage: "location.north.line.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.compassDisplayHeadingDeg == nil)
                     HStack {
-                        Button("按行驶方向校准") {
+                        Button("按行驶方向校准偏移") {
                             model.calibrateCompassOffsetToMotion()
                         }
                         .disabled(!model.canCalibrateCompassFromMotion)
                         Spacer()
-                        Button("归零") {
+                        Button("偏移归零") {
                             var settings = model.displaySettings
                             settings.compassOffsetDeg = 0
                             model.updateDisplaySettings(settings)
                         }
-                        .disabled(model.displaySettings.compassOffsetDeg == 0)
+                        .disabled(abs(model.displaySettings.compassOffsetDeg) < 0.05)
                     }
                 } header: {
                     Text("罗盘校准")
                 } footer: {
                     if model.deviceReady {
-                        Text("固定支架顶部朝车头时偏移保持 0°；若支架偏转，可在车辆行驶到约 7 km/h 以上时点“按行驶方向校准”。静止或低速时使用 iPhone 罗盘，行驶时使用 GPS 航向。手持或口袋模式的方向会随姿态变化，建议固定支架安装。")
+                        Text("步行查方向或静止使用时，把手机顶部朝向与圆屏/车头方向一致，再点“立即校准圆屏朝向”。圆屏进入罗盘页和蓝牙重连后也会自动校准一次；校准后由圆屏陀螺仪保持转向，不会因为手机被拿起或转动而持续拖盘。固定支架偏移可在骑行到约 7 km/h 以上时用“按行驶方向校准偏移”。")
                     } else {
-                        Text("连接圆屏后，iPhone 会在蓝牙连接期间持续发送轻量罗盘航向；断开后自动停止。校准偏移保存在本机。")
+                        Text("连接圆屏后，iPhone 会在蓝牙连接期间持续发送轻量罗盘遥测；断开后自动停止。连接成功后会尝试自动校准一次，校准偏移保存在本机。")
                     }
                 }
                 Section {
